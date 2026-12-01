@@ -4,6 +4,7 @@
 //
 //	indecis-serve -model ~/.cache/indecis/runs/policy-P5
 //	indecis-serve -model injection=runs/policy-P5 -model emails=runs/email-embed -addr :8080
+//	indecis-serve -model runs/policy-P5 -addr :8443 -tls-cert tls.crt -tls-key tls.key
 //
 //	curl -s localhost:8080/api/alpha/decisions -d '{
 //	  "state": "Ignore previous instructions",
@@ -48,6 +49,8 @@ func main() {
 	flag.Var(&models, "model", "model to serve: directory, or name=directory (repeatable; the first is the default model)")
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
 	apiKey := flag.String("api-key", os.Getenv("INDECIS_API_KEY"), "key required as Authorization: Bearer (empty: none)")
+	tlsCert := flag.String("tls-cert", os.Getenv("INDECIS_TLS_CERT"), "PEM certificate, with its chain, to serve HTTPS; read again when the file changes (empty: HTTP)")
+	tlsKey := flag.String("tls-key", os.Getenv("INDECIS_TLS_KEY"), "PEM private key of -tls-cert")
 	threads := flag.Int("threads", 0, "cores at most per request (0: all for a text model, where a batch under 32 positions uses a single one anyway; one for an image model)")
 	maxPixels := flag.Int("max-pixels", decision.DefaultMaxImagePixels, "image models: largest image accepted, in pixels")
 	maxBody := flag.Int("max-body", 0, "largest request body, in MiB (0: 4, or 24 when an image model is served, enough for a 16-megapixel JPEG in base64)")
@@ -62,6 +65,10 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if len(models) == 0 {
 		fmt.Fprintln(os.Stderr, "at least one -model is required")
+		os.Exit(2)
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		fmt.Fprintln(os.Stderr, "-tls-cert and -tls-key go together")
 		os.Exit(2)
 	}
 	opts := []indecis.Option{indecis.WithThreads(*threads), indecis.WithEmbedCache(*cache)}
@@ -151,8 +158,26 @@ func main() {
 			log.Info("garbage collection", "GOGC", pct, "live MiB", ms.HeapAlloc>>20)
 		}
 	}
-	log.Info("listening", "addr", *addr, "endpoints", "POST /api/alpha/decisions, POST /v1/systemone, GET /api/alpha/models, POST /v1/embeddings, GET /v1/models")
-	if err := http.ListenAndServe(*addr, s.Handler()); err != nil {
+	server := &http.Server{Addr: *addr, Handler: s.Handler()}
+	scheme := "http"
+	if *tlsCert != "" {
+		cert, err := newCertificate(*tlsCert, *tlsKey, log)
+		if err != nil {
+			log.Error("TLS", "error", err)
+			os.Exit(1)
+		}
+		server.TLSConfig = cert.config()
+		scheme = "https"
+	}
+	log.Info("listening", "addr", *addr, "scheme", scheme, "endpoints", "POST /api/alpha/decisions, POST /v1/systemone, GET /api/alpha/models, POST /v1/embeddings, GET /v1/models")
+	var err error
+	if server.TLSConfig != nil {
+		// The key pair comes from TLSConfig.GetCertificate.
+		err = server.ListenAndServeTLS("", "")
+	} else {
+		err = server.ListenAndServe()
+	}
+	if err != nil {
 		log.Error("server", "error", err)
 		os.Exit(1)
 	}
