@@ -51,6 +51,32 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+# indecis-serve alone, without a model: see its Dockerfile. A prerelease
+# moves neither latest nor the minor tag.
+dockers_v2:
+  - id: indecis-serve
+    ids: [indecis-serve]
+    dockerfile: decision/cmd/indecis-serve/Dockerfile
+    images:
+      - ghcr.io/bornholm/indecis-serve
+    tags:
+      - "{{ .Version }}"
+      - "{{ if not .Prerelease }}{{ .Major }}.{{ .Minor }}{{ end }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
+    extra_files:
+      - LICENSE
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    annotations:
+      "org.opencontainers.image.title": "indecis-serve"
+      "org.opencontainers.image.description": "HTTP server for indecis models: decisions and embeddings"
+      "org.opencontainers.image.source": "{{ .GitURL }}"
+      "org.opencontainers.image.revision": "{{ .FullCommit }}"
+      "org.opencontainers.image.version": "{{ .Version }}"
+      "org.opencontainers.image.created": "{{ .Date }}"
+      "org.opencontainers.image.licenses": "MIT"
+
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
