@@ -37,7 +37,7 @@ A question named like a learned question goes through the model's head, which is
 bin/indecis-serve -model support=model -addr :8443 -tls-cert tls.crt -tls-key tls.key
 ```
 
-The server reads both files again when either changes, so a certificate renewed in place needs no restart: cert-manager rewrites a mounted Secret this way. A renewal that cannot be loaded, such as a certificate written before its key, leaves the previous pair in service and logs a warning. A wrong path or a key that does not match stops the server at startup.
+The server looks at both files once per second at most and reads them again when either changed, so a certificate renewed in place needs no restart: cert-manager rewrites a mounted Secret this way. A renewal that cannot be loaded, such as a certificate written before its key, leaves the previous pair in service and logs a warning. A wrong path or a key that does not match stops the server at startup.
 
 ### Container image
 

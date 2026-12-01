@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -94,6 +96,11 @@ func TestCertificateServesAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The clock only moves when the test says so.
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	cert.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	cert.checked = cert.now()
 	listener, err := tls.Listen("tcp", "127.0.0.1:0", cert.config())
 	if err != nil {
 		t.Fatal(err)
@@ -107,18 +114,45 @@ func TestCertificateServesAndReloads(t *testing.T) {
 		t.Fatalf("certificate served: %q, want first", got)
 	}
 
-	// A renewal replaces both files.
+	// A renewal replaces both files. The files are not looked at again
+	// before the interval has passed.
 	second := writePair(t, certFile, keyFile, "second", start.Add(10*time.Second))
+	if got := served(t, addr, first); got != "first" {
+		t.Fatalf("certificate served within the check interval: %q, want first", got)
+	}
+	clock.Add(int64(checkInterval))
 	if got := served(t, addr, second); got != "second" {
 		t.Fatalf("certificate served after renewal: %q, want second", got)
 	}
 
-	// A certificate without its key keeps the pair in service.
+	// A certificate without its key keeps the pair in service, and is tried
+	// once per interval, not once per handshake.
+	var warnings atomic.Int64
+	cert.log = slog.New(countingHandler{slog.NewTextHandler(io.Discard, nil), &warnings})
 	other := filepath.Join(dir, "other")
 	writePair(t, certFile, other, "third", start.Add(20*time.Second))
-	if got := served(t, addr, second); got != "second" {
-		t.Fatalf("certificate served with a mismatched key: %q, want second", got)
+	clock.Add(int64(checkInterval))
+	for range 3 {
+		if got := served(t, addr, second); got != "second" {
+			t.Fatalf("certificate served with a mismatched key: %q, want second", got)
+		}
 	}
+	if got := warnings.Load(); got != 1 {
+		t.Fatalf("warnings for one failed check: %d, want 1", got)
+	}
+}
+
+// countingHandler counts the records at warning level or above.
+type countingHandler struct {
+	slog.Handler
+	warnings *atomic.Int64
+}
+
+func (h countingHandler) Handle(ctx context.Context, record slog.Record) error {
+	if record.Level >= slog.LevelWarn {
+		h.warnings.Add(1)
+	}
+	return h.Handler.Handle(ctx, record)
 }
 
 func TestNewCertificateRefusesAnUnusablePair(t *testing.T) {
