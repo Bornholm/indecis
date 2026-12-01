@@ -29,6 +29,27 @@ A question named like a learned question goes through the model's head, which is
 
 `-model` also accepts a raw backbone such as bekko, which then answers open questions only.
 
+### HTTPS
+
+`-tls-cert` and `-tls-key` name a PEM certificate, with its chain, and its private key. The server then answers HTTPS only, with TLS 1.2 at least. `INDECIS_TLS_CERT` and `INDECIS_TLS_KEY` set the same values.
+
+```bash
+bin/indecis-serve -model support=model -addr :8443 -tls-cert tls.crt -tls-key tls.key
+```
+
+The server reads both files again when either changes, so a certificate renewed in place needs no restart: cert-manager rewrites a mounted Secret this way. A renewal that cannot be loaded, such as a certificate written before its key, leaves the previous pair in service and logs a warning. A wrong path or a key that does not match stops the server at startup.
+
+### Container image
+
+Each release publishes `ghcr.io/bornholm/indecis-serve` for amd64 and arm64, tagged with the version (`0.12.0`), its minor (`0.12`) and `latest`. The image holds the server alone, on a distroless base, and runs as a non-root user. It carries no model: mount one and name it with `-model`.
+
+```bash
+docker run --rm -p 8080:8080 -v ./model:/models/support:ro \
+  ghcr.io/bornholm/indecis-serve -model support=/models/support
+```
+
+The image listens on `:8080`; a later `-addr` replaces it.
+
 | Option | Default | Effect |
 | --- | --- | --- |
 | `-model name=dir` | | served model, repeatable; the first one is the default |
