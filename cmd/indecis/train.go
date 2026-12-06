@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bornholm/indecis"
@@ -38,6 +42,8 @@ func runTrain(args []string) error {
 	distill := fs.Float64("distill", 0, "-search with -teacher: weight of the teacher's similarity distributions (KL), the contrastive loss weighing 1 − distill")
 	distillTemp := fs.Float64("distill-temp", 1, "-search with -teacher: temperature of the similarity distributions")
 	distillHidden := fs.Float64("distill-hidden", 0, "-search with -teacher: weight of the alignment 1 − cos(model, teacher)")
+	checkpoint := fs.String("checkpoint", "", "file where the state of the training is saved every -checkpoint-every and on interruption (Ctrl-C, SIGTERM); the same command resumes from it, and it is removed once the model is written")
+	checkpointEvery := fs.Duration("checkpoint-every", 10*time.Minute, "with -checkpoint: time between two saves (0: only on interruption)")
 	fs.Parse(args)
 	if *search {
 		if err := required(fs, "backbone", "train", "out"); err != nil {
@@ -88,7 +94,30 @@ func runTrain(args []string) error {
 	if err := required(fs, "backbone", "schema", "train", "out"); err != nil {
 		return err
 	}
+	if *checkpoint != "" && *open {
+		return fmt.Errorf("train -open does not use -checkpoint")
+	}
+	if *checkpoint == "" {
+		everySet := false
+		fs.Visit(func(f *flag.Flag) { everySet = everySet || f.Name == "checkpoint-every" })
+		if everySet {
+			return fmt.Errorf("train: -checkpoint-every requires -checkpoint")
+		}
+	}
+	// With -checkpoint, an interruption saves the state before leaving;
+	// without it, it ends the command at once, as before.
 	ctx := context.Background()
+	if *checkpoint != "" {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		// The first signal asks to save and leave; a second one, during a
+		// long save, ends the command as it would without -checkpoint.
+		go func() {
+			<-ctx.Done()
+			stop()
+		}()
+	}
 	sf, err := readSchema(*schemaPath)
 	if err != nil {
 		return err
@@ -131,6 +160,12 @@ func runTrain(args []string) error {
 	if *open && !lrSet {
 		to.LR = 2e-5 // the backbone embeddings are already good: we fine-tune them
 	}
+	to.Checkpoint, to.CheckpointEvery = *checkpoint, *checkpointEvery
+	if *checkpoint != "" {
+		if _, err := os.Stat(*checkpoint); err == nil {
+			log.Printf("resuming from %s", *checkpoint)
+		}
+	}
 	start := time.Now()
 	to.Progress = func(p indecis.Progress) {
 		if p.Step%50 == 0 || p.Step == p.Steps {
@@ -149,6 +184,9 @@ func runTrain(args []string) error {
 		}
 	} else {
 		if err := m.Fit(ctx, trainEx, to); err != nil {
+			if errors.Is(err, indecis.ErrInterrupted) {
+				return fmt.Errorf("%w: run the same command to resume", err)
+			}
 			return err
 		}
 		if len(calib) > 0 {
@@ -167,6 +205,13 @@ func runTrain(args []string) error {
 		return err
 	}
 	log.Printf("model written to %s", *out)
+	// The state has served once the model is written: failing to remove
+	// it takes nothing from the model.
+	if *checkpoint != "" {
+		if err := os.Remove(*checkpoint); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("the state was not removed: %v", err)
+		}
+	}
 	if len(test) > 0 {
 		return report(ctx, m, sf, test, *open)
 	}
