@@ -2,9 +2,12 @@ package indecis
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/rand"
+	"os"
 	"sort"
 	"time"
 
@@ -37,6 +40,15 @@ type TrainOptions struct {
 	Symmetric bool
 	// Progress, if provided, is called after each step.
 	Progress func(Progress)
+
+	// Checkpoint, if set, is a file where Fit saves the state of the
+	// training every CheckpointEvery (0: never on its own), and when its
+	// context ends: Fit then returns ErrInterrupted. A Fit that finds the
+	// file resumes from it, and ends with the weights an uninterrupted
+	// training gives; it refuses a state taken with other examples,
+	// options or model. The file is removed once the training is over.
+	Checkpoint      string
+	CheckpointEvery time.Duration
 
 	// Teacher, if set, is distilled into the model (see PruneMLP): the
 	// loss of each Spans question mixes the labels, weight 1 − Distill,
@@ -175,7 +187,8 @@ func (m *Model) Fit(ctx context.Context, examples []dataset.Example, opts TrainO
 	encOpt := optim.New(optim.Config{LR: opts.LR, Beta1: 0.9, Beta2: 0.999, Eps: 1e-8, WeightDecay: opts.WeightDecay})
 	headOpt := optim.New(optim.Config{LR: opts.HeadLR, Beta1: 0.9, Beta2: 0.999, Eps: 1e-8, WeightDecay: opts.WeightDecay})
 
-	rng := rand.New(rand.NewSource(opts.Seed))
+	src := newCountedSource(opts.Seed)
+	rng := rand.New(src)
 	stepsPerEpoch := (len(data) + opts.BatchSize - 1) / opts.BatchSize
 	total := stepsPerEpoch * opts.Epochs
 	warmup := int(math.Round(opts.Warmup * float64(total)))
@@ -188,10 +201,66 @@ func (m *Model) Fit(ctx context.Context, examples []dataset.Example, opts TrainO
 
 	start := time.Now()
 	step, tokens := 0, 0
-	for epoch := 0; epoch < opts.Epochs; epoch++ {
-		for _, batch := range batches(data, opts.BatchSize, rng) {
-			if err := ctx.Err(); err != nil {
+	var resumed *checkpoint
+	fingerprint := ""
+	if opts.Checkpoint != "" {
+		fingerprint = m.fingerprint(data, opts)
+		if resumed, err = readCheckpoint(opts.Checkpoint); err != nil {
+			return err
+		}
+	}
+	if resumed != nil {
+		if resumed.Fingerprint != fingerprint {
+			return fmt.Errorf("indecis: checkpoint %s was taken with other examples, options or model: remove it to start over", opts.Checkpoint)
+		}
+		if err := m.restore(resumed); err != nil {
+			return err
+		}
+		encOpt.Restore(resumed.enc)
+		headOpt.Restore(resumed.head)
+		step, tokens, start = resumed.Step, resumed.Tokens, start.Add(-resumed.Elapsed)
+		if err := src.skip(resumed.EpochDraws); err != nil {
+			return err
+		}
+		m.enc.Invalidate()
+	}
+	epochDraws := uint64(0)
+	save := func(epoch, batch int) error {
+		enc, head := encOpt.State(), headOpt.State()
+		return writeCheckpoint(opts.Checkpoint, &checkpoint{
+			Fingerprint: fingerprint, Epoch: epoch, Batch: batch, Step: step, Tokens: tokens,
+			EpochDraws: epochDraws, Draws: src.n, Elapsed: time.Since(start),
+			EncStep: enc.Step, HeadStep: head.Step,
+			weights: m.trainWeights(), enc: enc, head: head,
+		})
+	}
+	saved := time.Now()
+	firstEpoch := 0
+	if resumed != nil {
+		firstEpoch = resumed.Epoch
+	}
+	for epoch := firstEpoch; epoch < opts.Epochs; epoch++ {
+		epochDraws = src.n
+		epochBatches := batches(data, opts.BatchSize, rng)
+		first := 0
+		if resumed != nil && epoch == resumed.Epoch {
+			// The batches of the epoch are built again as they were, then
+			// the generator is brought where the next step expects it.
+			first = resumed.Batch
+			if err := src.skip(resumed.Draws); err != nil {
 				return err
+			}
+		}
+		for bi := first; bi < len(epochBatches); bi++ {
+			batch := epochBatches[bi]
+			if err := ctx.Err(); err != nil {
+				if opts.Checkpoint == "" {
+					return err
+				}
+				if serr := save(epoch, bi); serr != nil {
+					return errors.Join(err, serr)
+				}
+				return fmt.Errorf("%w in %s at step %d/%d (%w)", ErrInterrupted, opts.Checkpoint, step, total, err)
 			}
 			loss, n, err := m.trainStep(batch, grads, opts, rng)
 			if err != nil {
@@ -214,9 +283,20 @@ func (m *Model) Fit(ctx context.Context, examples []dataset.Example, opts TrainO
 			if opts.Progress != nil {
 				opts.Progress(Progress{Epoch: epoch, Step: step, Steps: total, Loss: loss, LR: opts.LR * f, Tokens: tokens, Elapsed: time.Since(start)})
 			}
+			if opts.Checkpoint != "" && opts.CheckpointEvery > 0 && time.Since(saved) >= opts.CheckpointEvery {
+				if err := save(epoch, bi+1); err != nil {
+					return err
+				}
+				saved = time.Now()
+			}
 		}
 	}
 	m.info.Steps += step
+	if opts.Checkpoint != "" {
+		if err := os.Remove(opts.Checkpoint); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }
 

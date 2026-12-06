@@ -87,6 +87,19 @@ humain       n=24    acc=0.750 P=0.583 R=0.875 AUC=0.898
 
 These numbers are modest, and that is expected: four templates do not cover the variety of real messages. A test set produced by the same templates would score 100%, which would tell you nothing. Add real texts to do better.
 
+### Interrupting a long training
+
+A training of several hours should not start over because the machine went down. With `-checkpoint`, the command saves its state in a file every ten minutes (`-checkpoint-every`), and once more when it is interrupted with Ctrl-C or SIGTERM:
+
+```bash
+bin/indecis train -backbone $B -schema examples/guide/schema.json \
+    -train data.jsonl -epochs 3 -out model -checkpoint model.state
+```
+
+Run the same command again to resume. The model it writes is the one an uninterrupted training gives, weight for weight, as long as the number of cores has not changed. The state belongs to one training: the command refuses to resume with other examples, options or backbone, and removes the file once the model is written. The file holds the weights and the moments of the optimizer, two to three times the size of the model.
+
+`-checkpoint` covers the training of fixed answers, not `-open` nor `-search`.
+
 ### Open mode
 
 With `-open`, the model does not learn fixed answers. It learns to match a text with the description of an option, so the options can change with every call: adding a topic needs no retraining.

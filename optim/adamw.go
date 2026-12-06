@@ -49,6 +49,27 @@ type AdamW struct {
 // New creates an optimizer.
 func New(cfg Config) *AdamW { return &AdamW{Cfg: cfg} }
 
+// State is what an optimizer has accumulated: its step count and the
+// moments of each parameter, in the order the parameters are given to Step.
+type State struct {
+	Step   int
+	M, V   [][]float32
+	SM, SV []map[int32][]float32
+}
+
+// State returns the optimizer's state. The slices are those of the
+// optimizer, not copies: write them before the next Step.
+func (o *AdamW) State() State {
+	return State{Step: o.step, M: o.m, V: o.v, SM: o.sm, SV: o.sv}
+}
+
+// Restore puts the optimizer back in a saved state, to resume training
+// where it stopped. The parameters given to the next Step must be the ones
+// the state was taken with.
+func (o *AdamW) Restore(s State) {
+	o.step, o.m, o.v, o.sm, o.sv = s.Step, s.M, s.V, s.SM, s.SV
+}
+
 // Steps returns the number of steps taken.
 func (o *AdamW) Steps() int { return o.step }
 
