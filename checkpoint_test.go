@@ -82,10 +82,47 @@ func TestFitResumesAfterAnInterruption(t *testing.T) {
 			t.Fatalf("stop at %d: resumed at %v", stopAt, steps)
 		}
 		sameWeights(t, whole, resumed)
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("the state outlives the training: %v", err)
+
+		// The state of the finished training is left for what follows:
+		// a Fit that finds it has nothing left to do.
+		steps = nil
+		again, err := New(bekkoDir(t), toySchema, 1, WithMaxLen(64))
+		if err != nil {
+			t.Fatal(err)
 		}
+		if err := again.Fit(context.Background(), toyData, opts); err != nil {
+			t.Fatal(err)
+		}
+		if len(steps) != 0 {
+			t.Fatalf("a finished training took steps %v", steps)
+		}
+		sameWeights(t, whole, again)
 	}
+}
+
+// An interruption before the first step leaves a state without moments,
+// which resumes like any other.
+func TestFitResumesAStateTakenBeforeTheFirstStep(t *testing.T) {
+	whole := fitWhole(t)
+	opts := checkpointOptions()
+	opts.Checkpoint = filepath.Join(t.TempDir(), "state")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m, err := New(bekkoDir(t), toySchema, 1, WithMaxLen(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Fit(ctx, toyData, opts); !errors.Is(err, ErrInterrupted) {
+		t.Fatal(err)
+	}
+	resumed, err := New(bekkoDir(t), toySchema, 1, WithMaxLen(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.Fit(context.Background(), toyData, opts); err != nil {
+		t.Fatal(err)
+	}
+	sameWeights(t, whole, resumed)
 }
 
 // A state written along the way, as a machine that goes down leaves it,
@@ -160,10 +197,31 @@ func TestFitRefusesAStateOfAnotherTraining(t *testing.T) {
 			t.Fatalf("other %s: resumed", name)
 		}
 	}
-	if err := os.WriteFile(path, []byte("not a state"), 0o644); err != nil {
+	// Another backbone of the same shape: here the same one, its heads
+	// drawn from another seed.
+	if other, err := New(bekkoDir(t), toySchema, 2, WithMaxLen(64)); err != nil {
+		t.Fatal(err)
+	} else if err := other.Fit(context.Background(), toyData, opts); err == nil {
+		t.Fatal("other weights: resumed")
+	}
+	state, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Fit(context.Background(), toyData, opts); err == nil {
-		t.Fatal("a damaged state resumed")
+	for name, damaged := range map[string][]byte{
+		"other file": []byte("not a state"),
+		"flipped":    append(append([]byte(nil), state[:len(state)/2]...), append([]byte{state[len(state)/2] ^ 1}, state[len(state)/2+1:]...)...),
+		"cut":        state[:len(state)-100],
+	} {
+		if err := os.WriteFile(path, damaged, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := New(bekkoDir(t), toySchema, 1, WithMaxLen(64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.Fit(context.Background(), toyData, opts); err == nil {
+			t.Fatalf("%s: a damaged state resumed", name)
+		}
 	}
 }

@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"math/rand"
-	"os"
 	"sort"
 	"time"
 
@@ -46,7 +44,9 @@ type TrainOptions struct {
 	// context ends: Fit then returns ErrInterrupted. A Fit that finds the
 	// file resumes from it, and ends with the weights an uninterrupted
 	// training gives; it refuses a state taken with other examples,
-	// options or model. The file is removed once the training is over.
+	// options or model. Fit leaves the state of the finished training in
+	// the file, so that what follows (Calibrate, Save) can fail without
+	// the training being lost: remove it once the model is saved.
 	Checkpoint      string
 	CheckpointEvery time.Duration
 
@@ -283,7 +283,8 @@ func (m *Model) Fit(ctx context.Context, examples []dataset.Example, opts TrainO
 			if opts.Progress != nil {
 				opts.Progress(Progress{Epoch: epoch, Step: step, Steps: total, Loss: loss, LR: opts.LR * f, Tokens: tokens, Elapsed: time.Since(start)})
 			}
-			if opts.Checkpoint != "" && opts.CheckpointEvery > 0 && time.Since(saved) >= opts.CheckpointEvery {
+			// The last step is saved once, below.
+			if opts.Checkpoint != "" && opts.CheckpointEvery > 0 && step < total && time.Since(saved) >= opts.CheckpointEvery {
 				if err := save(epoch, bi+1); err != nil {
 					return err
 				}
@@ -292,8 +293,10 @@ func (m *Model) Fit(ctx context.Context, examples []dataset.Example, opts TrainO
 		}
 	}
 	m.info.Steps += step
-	if opts.Checkpoint != "" {
-		if err := os.Remove(opts.Checkpoint); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// A training resumed from its end has nothing to write again.
+	if opts.Checkpoint != "" && (resumed == nil || resumed.Epoch < opts.Epochs) {
+		epochDraws = src.n
+		if err := save(opts.Epochs, 0); err != nil {
 			return err
 		}
 	}

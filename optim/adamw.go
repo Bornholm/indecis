@@ -68,6 +68,11 @@ func (o *AdamW) State() State {
 // the state was taken with.
 func (o *AdamW) Restore(s State) {
 	o.step, o.m, o.v, o.sm, o.sv = s.Step, s.M, s.V, s.SM, s.SV
+	// A state taken before the first step has no moments: Step allocates
+	// them, as it does for a new optimizer.
+	if len(o.m) == 0 {
+		o.m, o.v, o.sm, o.sv = nil, nil, nil, nil
+	}
 }
 
 // Steps returns the number of steps taken.

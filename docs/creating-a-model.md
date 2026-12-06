@@ -96,7 +96,7 @@ bin/indecis train -backbone $B -schema examples/guide/schema.json \
     -train data.jsonl -epochs 3 -out model -checkpoint model.state
 ```
 
-Run the same command again to resume. The model it writes is the one an uninterrupted training gives, weight for weight, as long as the number of cores has not changed. The state belongs to one training: the command refuses to resume with other examples, options or backbone, and removes the file once the model is written. The file holds the weights and the moments of the optimizer, two to three times the size of the model.
+Run the same command again to resume. The model it writes is the one an uninterrupted training gives, weight for weight, as long as the number of cores has not changed. The state belongs to one training: the command refuses to resume with other examples, options or backbone, and rejects a damaged file. It removes the file once the model is written, not before: an interruption during the calibration does not lose the training. The file holds the weights and the moments of the optimizer, two to three times the size of the model.
 
 `-checkpoint` covers the training of fixed answers, not `-open` nor `-search`.
 

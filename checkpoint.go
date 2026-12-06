@@ -2,6 +2,7 @@ package indecis
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -100,13 +101,21 @@ func (m *Model) fingerprint(data []encoded, opts TrainOptions) string {
 		opts.WeightDecay, opts.Warmup, opts.ClipNorm, opts.Dropout, opts.Seed, opts.Teacher != nil,
 		opts.Distill, opts.DistillTemp, opts.DistillHidden)
 	for _, q := range m.schema {
-		fmt.Fprintf(h, "%s %v %d\n", q.Name, q.Kind, len(q.Options))
+		fmt.Fprintf(h, "%q %v %q\n", q.Name, q.Kind, q.Options)
 	}
-	for _, w := range m.trainWeights() {
-		fmt.Fprintf(h, "%d ", len(w))
-	}
-	fmt.Fprintf(h, "\n%d\n", len(data))
 	buf := bufio.NewWriter(h)
+	// The weights are those the training starts from, on a resume too: the
+	// state is restored after this. They tell one backbone from another of
+	// the same shape, and one teacher from another.
+	weights := m.trainWeights()
+	if opts.Teacher != nil {
+		weights = append(weights, opts.Teacher.trainWeights()...)
+	}
+	for _, w := range weights {
+		binary.Write(buf, binary.LittleEndian, int64(len(w)))
+		binary.Write(buf, binary.LittleEndian, w)
+	}
+	fmt.Fprintf(buf, "\n%d\n", len(data))
 	for _, e := range data {
 		binary.Write(buf, binary.LittleEndian, int32(len(e.ids)))
 		binary.Write(buf, binary.LittleEndian, e.ids)
@@ -136,7 +145,9 @@ func writeCheckpoint(path string, c *checkpoint) (err error) {
 			os.Remove(f.Name())
 		}
 	}()
-	w := bufio.NewWriterSize(f, 1<<20)
+	// The file ends with the SHA-256 of what precedes it.
+	sum := sha256.New()
+	w := bufio.NewWriterSize(io.MultiWriter(f, sum), 1<<20)
 	head, err := json.Marshal(c)
 	if err != nil {
 		return err
@@ -178,6 +189,9 @@ func writeCheckpoint(path string, c *checkpoint) (err error) {
 	if err = w.Flush(); err != nil {
 		return err
 	}
+	if _, err = f.Write(sum.Sum(nil)); err != nil {
+		return err
+	}
 	if err = f.Sync(); err != nil {
 		return err
 	}
@@ -197,7 +211,15 @@ func readCheckpoint(path string) (*checkpoint, error) {
 		return nil, err
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(f, 1<<20)
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() < sha256.Size {
+		return nil, fmt.Errorf("indecis: checkpoint %s: damaged file", path)
+	}
+	sum := sha256.New()
+	r := bufio.NewReaderSize(io.TeeReader(io.LimitReader(f, st.Size()-sha256.Size), sum), 1<<20)
 	fail := func(err error) (*checkpoint, error) {
 		return nil, fmt.Errorf("indecis: checkpoint %s: %w", path, err)
 	}
@@ -212,8 +234,8 @@ func readCheckpoint(path string) (*checkpoint, error) {
 		}
 	}
 	// Lengths come from the file: a damaged one must not make us allocate
-	// what it claims.
-	const maxLen = 1 << 31
+	// what it claims, and no array is longer than the file.
+	maxLen := uint64(st.Size()) / 4
 	floats := func(n uint64) []float32 {
 		if rerr == nil && n > maxLen {
 			rerr = errors.New("damaged file")
@@ -282,6 +304,17 @@ func readCheckpoint(path string) (*checkpoint, error) {
 	c.enc.Step, c.head.Step = c.EncStep, c.HeadStep
 	if rerr != nil {
 		return fail(rerr)
+	}
+	// Whatever is left before the sum is not of this format either.
+	if n, _ := io.Copy(io.Discard, r); n != 0 {
+		return fail(errors.New("damaged file"))
+	}
+	want := make([]byte, sha256.Size)
+	if _, err := f.ReadAt(want, st.Size()-sha256.Size); err != nil {
+		return fail(err)
+	}
+	if !bytes.Equal(sum.Sum(nil), want) {
+		return fail(errors.New("damaged file"))
 	}
 	return c, nil
 }

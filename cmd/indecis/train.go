@@ -111,6 +111,12 @@ func runTrain(args []string) error {
 		var stop context.CancelFunc
 		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		// The first signal asks to save and leave; a second one, during a
+		// long save, ends the command as it would without -checkpoint.
+		go func() {
+			<-ctx.Done()
+			stop()
+		}()
 	}
 	sf, err := readSchema(*schemaPath)
 	if err != nil {
@@ -199,6 +205,13 @@ func runTrain(args []string) error {
 		return err
 	}
 	log.Printf("model written to %s", *out)
+	// The state has served once the model is written: failing to remove
+	// it takes nothing from the model.
+	if *checkpoint != "" {
+		if err := os.Remove(*checkpoint); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("the state was not removed: %v", err)
+		}
+	}
 	if len(test) > 0 {
 		return report(ctx, m, sf, test, *open)
 	}
