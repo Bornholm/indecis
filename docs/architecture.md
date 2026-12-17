@@ -11,7 +11,7 @@
 | `calibrate` | log-odds, production prior shift, evidence fusion |
 | `cmd/indecis` | command line: `synth`, `train`, `eval`, `predict`, `compact`, `split` |
 | `internal/modernbert` | ModernBERT encoder, forward and backward written by hand |
-| `linalg` | matrix products (portable SIMD, AVX2 assembly, scalar; int8 AVX-VNNI), vector operations, parallelism |
+| `linalg` | matrix products (portable SIMD, AVX2 assembly, scalar; int8 AVX-VNNI and AVX-512 VNNI), vector operations, parallelism |
 | `optim` | AdamW, and sparse Adam for the embedding table |
 | `safetensors` | safetensors reading (memory-mapped) and writing |
 | `teacher` (separate module) | labeling by LLMs, consensus, `indecis-teach` command |

@@ -40,3 +40,19 @@ func interleave4(dst, src []int8, n, stride int) { panic("linalg: no AVX2 quanti
 
 // ZeroUpper does nothing outside amd64 (see the amd64 version).
 func ZeroUpper() {}
+
+// CPU512 reports whether the processor supports AVX-512 VNNI: an x86
+// feature.
+func CPU512() bool { return false }
+
+func int8Wide() bool { return false }
+
+func microKernel8Deq2(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) bool {
+	return false
+}
+
+func edge8Panels() int { return 0 }
+
+func microKernel8Deq3(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) {
+	panic("linalg: no edge int8 kernel")
+}
