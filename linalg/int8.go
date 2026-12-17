@@ -209,9 +209,7 @@ func MatMul8N(c, a []float32, b *PackedB8, m int, accumulate bool, limit int) {
 		align = max(align, 2)
 	}
 	grain := max(1, colPanels/(4*active))
-	if grain >= align {
-		grain -= grain % align
-	}
+	grain = max(align, grain-grain%align)
 	ParallelN(active, colPanels, grain, work)
 }
 

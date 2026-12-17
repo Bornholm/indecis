@@ -38,8 +38,14 @@ func runCheck(args []string) error {
 		if h.AVX2FMA && !h.Assembly {
 			fmt.Println("assembly      turned off by INDECIS_NOASM=1")
 		}
-		if !h.AVXVNNI && !h.AVX512VNNI {
+		if h.AVX512VNNI && os.Getenv("INDECIS_NOAVX512") == "1" {
+			fmt.Println("avx-512       turned off by INDECIS_NOAVX512=1")
+		}
+		switch {
+		case !h.AVXVNNI && !h.AVX512VNNI:
 			fmt.Println("note          without AVX-VNNI or AVX-512 VNNI, -int8 has no effect: models compute in float32")
+		case !h.Int8:
+			fmt.Println("note          int8 kernels turned off: -int8 has no effect, models compute in float32")
 		}
 	}
 	if !h.SIMD || h.SIMDEmulated {

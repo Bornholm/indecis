@@ -172,15 +172,21 @@ func TestMatMul8RowsIndependent(t *testing.T) {
 }
 
 // MatMul8N gives, bit for bit, the portable kernel's integers rescaled
-// one value at a time: whatever tiles, edge kernels, blocks and workers
-// the product goes through.
+// tile by tile with Dequantize: whatever tiles, edge kernels and workers
+// the product goes through. The last three shapes are large enough for
+// several workers: the slices of column panels then cut the groups of
+// panels the wide and edge kernels take at once.
 func TestMatMul8MatchesPortable(t *testing.T) {
 	r := rand.New(rand.NewSource(9))
 	for _, s := range []struct{ m, k, n, limit int }{
 		{1, 70, 40, 1}, {2, 64, 64, 1}, {3, 64, 128, 1}, {4, 70, 100, 1}, {5, 384, 96, 1},
 		{6, 384, 384, 1}, {7, 1152, 384, 1}, {9, 384, 1152, 1}, {15, 384, 2304, 1},
-		{17, 33, 17, 1}, {100, 64, 176, 1}, {75, 384, 2304, 4},
+		{17, 33, 17, 1}, {100, 64, 176, 1},
+		{159, 384, 2304, 4}, {913, 384, 384, 4}, {458, 384, 776, 4},
 	} {
+		if s.limit > 1 && s.m*s.n*s.k/(4*macsPerWorker) < 2 {
+			t.Fatalf("m=%d k=%d n=%d: too small for several workers", s.m, s.k, s.n)
+		}
 		for _, accumulate := range []bool{false, true} {
 			name := fmt.Sprintf("m=%d/k=%d/n=%d/limit=%d/acc=%v", s.m, s.k, s.n, s.limit, accumulate)
 			a := randSlice(r, s.m*s.k)
@@ -198,16 +204,10 @@ func TestMatMul8MatchesPortable(t *testing.T) {
 			for i0 := 0; i0 < s.m; i0 += mr8 {
 				for j0 := 0; j0 < s.n; j0 += nr8 {
 					p := j0 / nr8
+					cols := min(nr8, s.n-j0)
 					microKernel8Go(b.kq, apack[i0*lda:(i0+mr8)*lda], lda, b.data[p*b.kq*nr8*4:(p+1)*b.kq*nr8*4], &tile)
 					for i := i0; i < min(i0+mr8, s.m); i++ {
-						for j := j0; j < min(j0+nr8, s.n); j++ {
-							// Explicit conversions: no fused multiply-add.
-							v := float32(float32(float32(float32(tile[(i-i0)*nr8+j-j0])-b.zc[j])*b.scale[j]) * sa[i])
-							if accumulate {
-								v = want[i*s.n+j] + v
-							}
-							want[i*s.n+j] = v
-						}
+						Dequantize(want[i*s.n+j0:i*s.n+j0+cols], tile[(i-i0)*nr8:(i-i0)*nr8+cols], b.scale[j0:j0+cols], b.zc[j0:j0+cols], sa[i], accumulate)
 					}
 				}
 			}
