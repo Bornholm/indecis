@@ -209,7 +209,11 @@ func MatMul8N(c, a []float32, b *PackedB8, m int, accumulate bool, limit int) {
 		align = max(align, 2)
 	}
 	grain := max(1, colPanels/(4*active))
-	grain = max(align, grain-grain%align)
+	if colPanels >= 2*align {
+		// A product too narrow for two such slices keeps its grain:
+		// several workers there are worth more than the wide kernels.
+		grain = max(align, grain-grain%align)
+	}
 	ParallelN(active, colPanels, grain, work)
 }
 
