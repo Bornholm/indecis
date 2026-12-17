@@ -22,11 +22,11 @@ Clearing the upper AVX registers (`linalg.ZeroUpper`) before the scalar code tha
 
 ## Settings
 
-`indecis check` reports what speeds up computation on the current machine: portable SIMD in hardware or emulated, vector width, AVX2 and FMA, AVX-VNNI. It exits with status 1 when SIMD is missing or emulated. From Go: `indecis.DetectHardware()`.
+`indecis check` reports what speeds up computation on the current machine: portable SIMD in hardware or emulated, vector width, AVX2 and FMA, AVX-VNNI, AVX-512 VNNI. It exits with status 1 when SIMD is missing or emulated. From Go: `indecis.DetectHardware()`.
 
 | Option | Effect |
 | --- | --- |
-| `WithInt8()` | layers computed in int8 when the CPU has AVX-VNNI (Intel since Alder Lake, AMD since Zen 4); no effect elsewhere |
+| `WithInt8()` | layers computed in int8 when the CPU has AVX-VNNI (Intel since Alder Lake, AMD since Zen 4) or AVX-512 VNNI (Xeon since Cascade Lake, used first when both exist; `INDECIS_NOAVX512=1` turns it off); no effect elsewhere |
 | `WithThreads(n)` | maximum number of cores (0: all) |
 | `WithMaxLen(n)` | tokens read per text, 256 by default |
 | `WithEmbedCache(n)` | keeps the embeddings of open-mode options |

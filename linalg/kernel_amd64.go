@@ -91,19 +91,61 @@ func CPU() (avx2FMA, avxVNNI bool) {
 	return avx2FMA, avx2FMA && detectVNNI()
 }
 
+//go:noescape
+func microKernelVNNI512(kq int, ap *uint8, lda int, bp *int8, tile *int32)
+
+//go:noescape
+func microKernelVNNI512Deq(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc int, sb, zc, sa *float32, accumulate int)
+
+//go:noescape
+func microKernelVNNI512Deq2(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc int, sb, zc, sa *float32, accumulate int)
+
+// vnni512 reports whether the int8 AVX-512 VNNI micro-kernels (EVEX
+// form, 512-bit registers) can be used. Server processors often have
+// this form without the VEX one (Xeon from Cascade Lake, Zen 4).
+// INDECIS_NOASM=1 disables them, and INDECIS_NOAVX512=1 disables them
+// alone, to compare with the AVX-VNNI kernels on a processor that has
+// both.
+var vnni512 = avx2 && os.Getenv("INDECIS_NOAVX512") != "1" && detectVNNI512()
+
+func detectVNNI512() bool {
+	maxLeaf, _, _, _ := cpuid(0, 0)
+	if maxLeaf < 7 {
+		return false
+	}
+	if _, _, ecx1, _ := cpuid(1, 0); ecx1&(1<<27) == 0 { // OSXSAVE
+		return false
+	}
+	// XMM, YMM, opmask and both halves of the ZMM state saved by the OS.
+	if xcr0, _ := xgetbv(); xcr0&0xE6 != 0xE6 {
+		return false
+	}
+	_, ebx7, ecx7, _ := cpuid(7, 0)
+	const avx512f, avx512vnni = 1 << 16, 1 << 11
+	return ebx7&avx512f != 0 && ecx7&avx512vnni != 0
+}
+
+// CPU512 reports whether the processor and the OS support AVX-512 VNNI,
+// whether or not the environment turned the kernels off.
+func CPU512() bool { return cpuAVX2() && detectVNNI512() }
+
 // Int8Fast reports whether MatMul8 has a hardware kernel. Without it,
 // the portable kernel is exact but much slower than MatMul.
-func Int8Fast() bool { return vnni }
+func Int8Fast() bool { return vnni || vnni512 }
 
 func microKernel8(kq int, ap []uint8, lda int, bp []int8, tile *[mr8 * nr8]int32) {
-	if vnni {
+	if vnni || vnni512 {
 		if kq == 0 {
 			*tile = [mr8 * nr8]int32{}
 			return
 		}
 		_ = ap[(mr8-1)*lda+kq*4-1]
 		_ = bp[kq*nr8*4-1]
-		microKernelVNNI(kq, &ap[0], lda, &bp[0], &tile[0])
+		if vnni512 {
+			microKernelVNNI512(kq, &ap[0], lda, &bp[0], &tile[0])
+		} else {
+			microKernelVNNI(kq, &ap[0], lda, &bp[0], &tile[0])
+		}
 		return
 	}
 	microKernel8Go(kq, ap, lda, bp, tile)
@@ -115,9 +157,10 @@ func microKernelVNNIDeq(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc in
 // microKernel8Deq computes a whole 6×16 tile of C, rows ldc apart:
 // c[r][j] (+)= sa[r]·sb[j]·(Σ a·b − zc[j]), the rescaling done in the
 // kernel's registers. It reports false, doing nothing, without the
-// AVX-VNNI kernel: the caller then goes through microKernel8.
+// AVX-VNNI or AVX-512 VNNI kernel: the caller then goes through
+// microKernel8.
 func microKernel8Deq(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) bool {
-	if !vnni || kq == 0 {
+	if !(vnni || vnni512) || kq == 0 {
 		return false
 	}
 	_ = ap[(mr8-1)*lda+kq*4-1]
@@ -130,7 +173,77 @@ func microKernel8Deq(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc in
 	if accumulate {
 		acc = 1
 	}
-	microKernelVNNIDeq(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
+	if vnni512 {
+		microKernelVNNI512Deq(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
+	} else {
+		microKernelVNNIDeq(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
+	}
+	return true
+}
+
+//go:noescape
+func microKernelVNNIDeq3(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc int, sb, zc, sa *float32, accumulate int)
+
+//go:noescape
+func microKernelVNNI512Deq3(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc int, sb, zc, sa *float32, accumulate int)
+
+// edge8Panels is the number of adjacent panels of B microKernel8Deq3
+// handles at once: 4 with AVX-512 VNNI, 2 with AVX-VNNI, 0 without a
+// kernel.
+func edge8Panels() int {
+	switch {
+	case vnni512:
+		return 4
+	case vnni:
+		return 2
+	}
+	return 0
+}
+
+// microKernel8Deq3 is microKernel8Deq for the last rows of A: the first
+// edge8Rows rows of ap over edge8Panels() adjacent panels of B, a whole
+// tile of C rescaled in the kernel's registers. It does half the work of
+// a 6-row tile. bp holds the panels, sb and zc their columns.
+func microKernel8Deq3(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) {
+	w := edge8Panels() * nr8
+	_ = ap[(edge8Rows-1)*lda+kq*4-1]
+	_ = bp[w*kq*4-1]
+	_ = c[(edge8Rows-1)*ldc+w-1]
+	_ = sb[w-1]
+	_ = zc[w-1]
+	_ = sa[edge8Rows-1]
+	acc := 0
+	if accumulate {
+		acc = 1
+	}
+	if vnni512 {
+		microKernelVNNI512Deq3(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
+	} else {
+		microKernelVNNIDeq3(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
+	}
+}
+
+// int8Wide reports whether microKernel8Deq2 has a kernel.
+func int8Wide() bool { return vnni512 }
+
+// microKernel8Deq2 is microKernel8Deq on two adjacent panels of B: a
+// whole 6×32 tile of C, bp holding both panels, sb and zc 32 columns. It
+// reports false, doing nothing, without the AVX-512 VNNI kernel.
+func microKernel8Deq2(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) bool {
+	if !vnni512 || kq == 0 {
+		return false
+	}
+	_ = ap[(mr8-1)*lda+kq*4-1]
+	_ = bp[2*kq*nr8*4-1]
+	_ = c[(mr8-1)*ldc+2*nr8-1]
+	_ = sb[2*nr8-1]
+	_ = zc[2*nr8-1]
+	_ = sa[mr8-1]
+	acc := 0
+	if accumulate {
+		acc = 1
+	}
+	microKernelVNNI512Deq2(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
 	return true
 }
 

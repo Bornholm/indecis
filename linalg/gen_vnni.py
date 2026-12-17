@@ -131,4 +131,72 @@ for r in range(6):
     out.append("\tVMOVUPS Y%d, 32(DX)" % (2 * r + 1))
     out.append("\tADDQ R10, DX")
 out.append("\tVZEROUPPER\n\tRET")
+# The last rows of A: 3 rows over two adjacent panels of B, a 3x32 tile.
+# Twelve accumulators again, so the same throughput as the 6x16 tile, and
+# half the work of a 6-row tile when at most 3 rows remain.
+out.append("""
+// func microKernelVNNIDeq3(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc int, sb, zc, sa *float32, accumulate int)
+//
+// 3x32 tile on two adjacent panels of B (bp, and bp + kq*64), rescaled
+// and stored as float32 in C like microKernelVNNIDeq. Y0..Y11 accumulate
+// C (row r, 8 columns each, in Y(4r)..Y(4r+3)), Y12..Y14 broadcast 4
+// bytes of the 3 rows of A, Y15 carries 8 columns x 4 depths of B. sb
+// and zc hold 32 columns, sa 3 rows.
+TEXT ·microKernelVNNIDeq3(SB), NOSPLIT, $0-80
+	MOVQ kq+0(FP), CX
+	MOVQ ap+8(FP), SI
+	MOVQ lda+16(FP), R8
+	MOVQ bp+24(FP), DI
+	MOVQ c+32(FP), DX
+	MOVQ ldc+40(FP), R10
+	SHLQ $2, R10
+	MOVQ sb+48(FP), R11
+	MOVQ zc+56(FP), R12
+	MOVQ sa+64(FP), BX
+	MOVQ accumulate+72(FP), AX
+	MOVQ CX, R13
+	SHLQ $6, R13
+""")
+for r in range(12):
+    out.append("\tVPXOR Y%d, Y%d, Y%d" % (r, r, r))
+out.append("""
+	TESTQ CX, CX
+	JEQ   deq3
+
+loop3:""")
+for r in range(3):
+    out.append("\tVPBROADCASTD %s, Y%d" % (addr[r], 12 + r))
+for c, src in enumerate(["(DI)", "32(DI)", "(DI)(R13*1)", "32(DI)(R13*1)"]):
+    out.append("\tVMOVDQU %s, Y15" % src)
+    for r in range(3):
+        out.append(vpdpbusd(4 * r + c, 12 + r, 15))
+out.append("""	ADDQ $4, SI
+	ADDQ $64, DI
+	DECQ CX
+	JNZ  loop3
+
+deq3:""")
+for r in range(3):
+    out.append("\tVBROADCASTSS %s(BX), Y%d" % (str(4 * r) if r else "", 12 + r))
+for r in range(3):
+    for c in range(4):
+        i = 4 * r + c
+        off = str(32 * c) if c else ""
+        out.append("\tVCVTDQ2PS Y%d, Y%d" % (i, i))
+        out.append("\tVSUBPS %s(R12), Y%d, Y%d" % (off, i, i))
+        out.append("\tVMULPS %s(R11), Y%d, Y%d" % (off, i, i))
+        out.append("\tVMULPS Y%d, Y%d, Y%d" % (12 + r, i, i))
+out.append("\tTESTQ AX, AX\n\tJEQ   put3")
+for r in range(3):
+    for c in range(4):
+        off = str(32 * c) if c else ""
+        out.append("\tVADDPS %s(DX), Y%d, Y%d" % (off, 4 * r + c, 4 * r + c))
+        out.append("\tVMOVUPS Y%d, %s(DX)" % (4 * r + c, off))
+    out.append("\tADDQ R10, DX")
+out.append("\tVZEROUPPER\n\tRET\n\nput3:")
+for r in range(3):
+    for c in range(4):
+        out.append("\tVMOVUPS Y%d, %s(DX)" % (4 * r + c, str(32 * c) if c else ""))
+    out.append("\tADDQ R10, DX")
+out.append("\tVZEROUPPER\n\tRET")
 print("\n".join(out))

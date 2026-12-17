@@ -20,6 +20,11 @@ import (
 const (
 	mr8 = 6  // rows of a tile
 	nr8 = 16 // columns of a tile
+
+	// edge8Rows is the number of rows of the edge kernel
+	// (microKernel8Deq3): when at most that many rows of A remain, it
+	// computes them without a whole 6-row tile.
+	edge8Rows = 3
 )
 
 // PackedB8 is a quantized and packed B operand: panels of 16 columns,
@@ -104,18 +109,65 @@ func MatMul8N(c, a []float32, b *PackedB8, m int, accumulate bool, limit int) {
 	quantizeA(apack, sa, a, m, k, lda)
 
 	colPanels := (n + nr8 - 1) / nr8
+	wide := int8Wide()
+	e3 := edge8Panels()
 	// Each worker handles a slice of column panels [lo, hi) for all row
 	// panels. A whole tile is rescaled and stored by the kernel itself;
 	// the tiles on the edges of C go through Dequantize.
 	work := func(lo, hi int) {
 		var tile [mr8 * nr8]int32
-		var edge [mr8 * nr8]float32
+		var edge [mr8 * 2 * nr8]float32 // 6×32 or 3×64
 		for pi := 0; pi < rowPanels; pi++ {
 			ap := apack[pi*mr8*lda : (pi+1)*mr8*lda]
 			i0 := pi * mr8
 			rows := min(mr8, m-i0)
 			for pj := lo; pj < hi; pj++ {
 				j0 := pj * nr8
+				if rows <= edge8Rows && e3 > 0 && pj+e3 <= hi && j0+e3*nr8 <= n {
+					// Last rows: half a tile's work, on several
+					// panels at once.
+					w := e3 * nr8
+					bp := b.data[pj*kq*nr8*4 : (pj+e3)*kq*nr8*4]
+					pj += e3 - 1
+					if rows == edge8Rows {
+						microKernel8Deq3(kq, ap, lda, bp, c[i0*n+j0:], n, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate)
+						continue
+					}
+					if accumulate {
+						for r := 0; r < rows; r++ {
+							copy(edge[r*w:(r+1)*w], c[(i0+r)*n+j0:])
+						}
+					}
+					microKernel8Deq3(kq, ap, lda, bp, edge[:], w, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate)
+					for r := 0; r < rows; r++ {
+						copy(c[(i0+r)*n+j0:(i0+r)*n+j0+w], edge[r*w:(r+1)*w])
+					}
+					continue
+				}
+				if wide && pj+1 < hi && j0+2*nr8 <= n {
+					// Two whole panels in one 6×32 tile; the last
+					// rows go through a full tile, as below.
+					bp := b.data[pj*kq*nr8*4 : (pj+2)*kq*nr8*4]
+					if rows == mr8 {
+						if microKernel8Deq2(kq, ap, lda, bp, c[i0*n+j0:], n, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate) {
+							pj++
+							continue
+						}
+					} else {
+						if accumulate {
+							for r := 0; r < rows; r++ {
+								copy(edge[r*2*nr8:(r+1)*2*nr8], c[(i0+r)*n+j0:])
+							}
+						}
+						if microKernel8Deq2(kq, ap, lda, bp, edge[:], 2*nr8, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate) {
+							for r := 0; r < rows; r++ {
+								copy(c[(i0+r)*n+j0:(i0+r)*n+j0+2*nr8], edge[r*2*nr8:(r+1)*2*nr8])
+							}
+							pj++
+							continue
+						}
+					}
+				}
 				cols := min(nr8, n-j0)
 				bp := b.data[pj*kq*nr8*4 : (pj+1)*kq*nr8*4]
 				if rows == mr8 && cols == nr8 &&
@@ -123,8 +175,8 @@ func MatMul8N(c, a []float32, b *PackedB8, m int, accumulate bool, limit int) {
 					continue
 				}
 				if cols == nr8 && Int8Fast() {
-					// Last rows: the kernel rescales into a full tile,
-					// copied back row by row.
+					// Last rows: the kernel rescales into a full
+					// tile, copied back row by row.
 					if accumulate {
 						for r := 0; r < rows; r++ {
 							copy(edge[r*nr8:(r+1)*nr8], c[(i0+r)*n+j0:])
@@ -145,13 +197,24 @@ func MatMul8N(c, a []float32, b *PackedB8, m int, accumulate bool, limit int) {
 			}
 		}
 	}
-	// Same rule as MatMul: one worker per sufficient slice of work.
+	// Same rule as MatMul: one worker per sufficient slice of work, a
+	// multiple of what the wide and edge kernels take at once.
 	active := min(max(1, min(limit, Workers())), max(1, m*n*k/(4*macsPerWorker)))
 	if active == 1 {
 		work(0, colPanels)
 		return
 	}
-	ParallelN(active, colPanels, max(1, colPanels/(4*active)), work)
+	align := max(1, e3)
+	if wide {
+		align = max(align, 2)
+	}
+	grain := max(1, colPanels/(4*active))
+	if colPanels >= 2*align {
+		// A product too narrow for two such slices keeps its grain:
+		// several workers there are worth more than the wide kernels.
+		grain = max(align, grain-grain%align)
+	}
+	ParallelN(active, colPanels, grain, work)
 }
 
 // quantizeA quantizes each row of A to uint8 (quantized zero: 128), one

@@ -25,6 +25,14 @@ type Hardware struct {
 	// AVXVNNI reports whether the processor supports AVX-VNNI, used by the
 	// int8 matrix kernel (WithInt8).
 	AVXVNNI bool
+	// AVX512VNNI reports whether the processor supports AVX-512 VNNI, used
+	// by the int8 matrix kernel in preference to AVX-VNNI. Server
+	// processors often have this form only.
+	AVX512VNNI bool
+	// Int8 reports whether an int8 matrix kernel is active: supported by
+	// the processor and not turned off by INDECIS_NOASM=1 or
+	// INDECIS_NOAVX512=1. Without one, WithInt8 has no effect.
+	Int8 bool
 	// Assembly reports whether the assembly kernels are active: supported
 	// by the processor and not turned off by INDECIS_NOASM=1.
 	Assembly bool
@@ -35,5 +43,7 @@ func DetectHardware() Hardware {
 	h := Hardware{Arch: runtime.GOARCH, SIMD: linalg.Accelerated, Assembly: linalg.Assembly()}
 	h.VectorBits, h.SIMDEmulated = linalg.SIMDInfo()
 	h.AVX2FMA, h.AVXVNNI = linalg.CPU()
+	h.AVX512VNNI = linalg.CPU512()
+	h.Int8 = linalg.Int8Fast()
 	return h
 }
