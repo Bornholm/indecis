@@ -112,7 +112,9 @@ func Dequantize(dst []float32, acc []int32, sb, zc []float32, sa float32, accumu
 		v.Store(dst[j:])
 	}
 	for ; j < len(dst); j++ {
-		v := (float32(acc[j]) - zc[j]) * sb[j] * sa
+		// Explicit conversion: no product fused with the addition into C,
+		// as in the vectors above and in the kernels.
+		v := float32((float32(acc[j]) - zc[j]) * sb[j] * sa)
 		if accumulate {
 			dst[j] += v
 		} else {

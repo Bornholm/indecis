@@ -32,7 +32,11 @@ func QuantizeRowU8(dst []uint8, x []float32, inv float32) int32 {
 
 func Dequantize(dst []float32, acc []int32, sb, zc []float32, sa float32, accumulate bool) {
 	for j := range dst {
-		v := (float32(acc[j]) - zc[j]) * sb[j] * sa
+		// The explicit conversion keeps the compiler from fusing the last
+		// product with the addition into C (arm64 does): the int8 kernels
+		// multiply then add, and a row must get the same values through
+		// either.
+		v := float32((float32(acc[j]) - zc[j]) * sb[j] * sa)
 		if accumulate {
 			dst[j] += v
 		} else {
