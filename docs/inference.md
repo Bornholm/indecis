@@ -26,7 +26,7 @@ Clearing the upper AVX registers (`linalg.ZeroUpper`) before the scalar code tha
 
 | Option | Effect |
 | --- | --- |
-| `WithInt8()` | layers computed in int8 when the CPU has AVX-VNNI (Intel since Alder Lake, AMD since Zen 4), AVX-512 VNNI (Xeon since Cascade Lake, used first when both exist; `INDECIS_NOAVX512=1` turns it off) or, failing those, AVX2 (a slower kernel with the same results: 1.4 to 2.4 times faster than float32 on an EPYC 7282; `INDECIS_INT8=float` turns it off); no effect elsewhere |
+| `WithInt8()` | layers computed in int8 when the CPU has AVX-VNNI (Intel since Alder Lake, AMD since Zen 4), AVX-512 VNNI (Xeon since Cascade Lake, used first when both exist; `INDECIS_NOAVX512=1` turns it off) or, failing those, AVX2 (a slower kernel computing the same integer sums: 1.4 to 2.4 times faster than float32 on an EPYC 7282; `INDECIS_INT8=float` turns it off); no effect elsewhere |
 | `WithThreads(n)` | maximum number of cores (0: all) |
 | `WithMaxLen(n)` | tokens read per text, 256 by default |
 | `WithEmbedCache(n)` | keeps the embeddings of open-mode options |
@@ -58,7 +58,7 @@ For a known domain, prune on the training data. For a model that will see unfore
 ## What makes inference fast
 
 - **A dedicated inference path**: nothing is kept for backpropagation, buffers are reused, and the weights are prepared once for the matrix products.
-- **int8**: weights quantized per channel, activations per token, exact integer sums. The micro-kernel uses the AVX-VNNI `VPDPBUSD` instruction, in its VEX form that the Go assembler does not know: `linalg/gen_vnni.py` writes it byte by byte. A processor with AVX2 but no VNNI (AMD before Zen 4, Intel before Cascade Lake and Alder Lake) goes through `VPMADDUBSW` and `VPMADDWD` instead (`linalg/gen_avx2i8.py`). `VPMADDUBSW` saturates the sum of two uint8·int8 products, so the kernel first moves the sign of each activation onto the weights it multiplies, which bounds the sum: the integers are those of `VPDPBUSD`, and the embeddings of a model are the same on both kernels.
+- **int8**: weights quantized per channel, activations per token, exact integer sums. The micro-kernel uses the AVX-VNNI `VPDPBUSD` instruction, in its VEX form that the Go assembler does not know: `linalg/gen_vnni.py` writes it byte by byte. A processor with AVX2 but no VNNI (AMD before Zen 4, Intel before Cascade Lake and Alder Lake) goes through `VPMADDUBSW` and `VPMADDWD` instead (`linalg/gen_avx2i8.py`). `VPMADDUBSW` saturates the sum of two uint8·int8 products, so the kernel first moves the sign of each activation onto the weights it multiplies, which bounds the sum: the integers are those of `VPDPBUSD`. The float results match the VNNI kernels bit for bit while the integer sums stay under 2²⁴, which real activations do; beyond, the two round differently in the last bit.
 - **Go 1.27 portable SIMD** for everything around the products: quantization, rescaling, GELU, normalization, softmax. Each operation has a scalar fallback with the same contract, and none is written in assembly.
 - **A memory-mapped embedding table**: only the pages of the tokens actually met are read.
 - **Few passes around the products**, in AVX2 assembly where portable SIMD lacks registers: the activations are quantized in one pass (maximum, then rounding narrowed 32 values at a time), the gated GELU keeps its 17 constants in memory operands rather than spilling them, and the last rows of a product, when the text length is not a multiple of 6, are rescaled in the kernel too.
