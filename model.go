@@ -111,9 +111,11 @@ func WithMaxLen(n int) Option { return func(m *Model) { m.maxLen = n } }
 func WithThreads(n int) Option { return func(*Model) { linalg.SetMaxWorkers(n) } }
 
 // WithInt8 makes the encoder's layers compute in int8 (per-channel
-// weights, per-token activations) when the processor has AVX-VNNI;
-// without it, the option has no effect. Inference is about twice as fast
-// and the layer weights four times smaller; the decisions of the
+// weights, per-token activations) when the processor has AVX-VNNI,
+// AVX-512 VNNI or, failing those, AVX2 (DetectHardware().Int8Kernel);
+// without any, the option has no effect. Inference is about twice as
+// fast, less on the AVX2 kernel, and the layer weights four times
+// smaller; the decisions of the
 // injection detector (xolo-plugin-injection-guard) are unchanged on its
 // reference set. The gap should still be checked for each model (Evaluate
 // with and without the option).

@@ -30,7 +30,7 @@ func main() {
 	iters := flag.Int("n", 50, "requests per measurement")
 	cpuprof := flag.String("cpuprofile", "", "CPU profile of isolated requests")
 	memprof := flag.String("memprofile", "", "heap profile after the first request")
-	int8 := flag.Bool("int8", false, "int8 layers (AVX-VNNI or AVX-512 VNNI)")
+	int8 := flag.Bool("int8", false, "int8 layers (AVX2, AVX-VNNI or AVX-512 VNNI)")
 	eval := flag.String("eval", "", "reference sets (JSONL, comma-separated) to evaluate")
 	clients := flag.Int("clients", 0, "also measure the throughput of this many simultaneous clients")
 	flag.Parse()

@@ -73,7 +73,26 @@ func microKernelVNNI(kq int, ap *uint8, lda int, bp *int8, tile *int32)
 
 // vnni reports whether the int8 AVX-VNNI micro-kernel (VEX form) can be
 // used. INDECIS_NOASM=1 disables it too.
-var vnni = avx2 && detectVNNI()
+var vnni = avx2 && !forceAVX2I8 && detectVNNI()
+
+// forceAVX2I8 (INDECIS_INT8=avx2) turns the VNNI kernels off, to measure
+// the AVX2 int8 kernels on a processor that has VNNI.
+var forceAVX2I8 = os.Getenv("INDECIS_INT8") == "avx2"
+
+//go:noescape
+func microKernelAVX2I8(kq int, ap *uint8, lda int, bp *int8, tile *int32)
+
+//go:noescape
+func microKernelAVX2I8Deq(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc int, sb, zc, sa *float32, accumulate int)
+
+//go:noescape
+func microKernelAVX2I8DeqC(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc int, sb, zc, sa *float32, accumulate int)
+
+// avx2i8 reports whether the int8 products go through the AVX2 kernels,
+// on a processor without VNNI. They need the bytes of B in [-127, 127],
+// which the quantization guarantees, and give the same integers.
+// INDECIS_INT8=float turns them off.
+var avx2i8 = avx2 && !vnni && !vnni512 && os.Getenv("INDECIS_INT8") != "float"
 
 func detectVNNI() bool {
 	maxLeaf, _, _, _ := cpuid(0, 0)
@@ -106,7 +125,7 @@ func microKernelVNNI512Deq2(kq int, ap *uint8, lda int, bp *int8, c *float32, ld
 // INDECIS_NOASM=1 disables them, and INDECIS_NOAVX512=1 disables them
 // alone, to compare with the AVX-VNNI kernels on a processor that has
 // both.
-var vnni512 = avx2 && os.Getenv("INDECIS_NOAVX512") != "1" && detectVNNI512()
+var vnni512 = avx2 && !forceAVX2I8 && os.Getenv("INDECIS_NOAVX512") != "1" && detectVNNI512()
 
 func detectVNNI512() bool {
 	maxLeaf, _, _, _ := cpuid(0, 0)
@@ -131,7 +150,22 @@ func CPU512() bool { return cpuAVX2() && detectVNNI512() }
 
 // Int8Fast reports whether MatMul8 has a hardware kernel. Without it,
 // the portable kernel is exact but much slower than MatMul.
-func Int8Fast() bool { return vnni || vnni512 }
+func Int8Fast() bool { return vnni || vnni512 || avx2i8 }
+
+// Int8Kernel names the int8 kernel in use, "" without one. The AVX2
+// kernel is the slowest of the three: three instructions where VNNI has
+// one.
+func Int8Kernel() string {
+	switch {
+	case vnni512:
+		return "avx-512 vnni"
+	case vnni:
+		return "avx-vnni"
+	case avx2i8:
+		return "avx2"
+	}
+	return ""
+}
 
 func microKernel8(kq int, ap []uint8, lda int, bp []int8, tile *[mr8 * nr8]int32) {
 	if vnni || vnni512 {
@@ -148,6 +182,12 @@ func microKernel8(kq int, ap []uint8, lda int, bp []int8, tile *[mr8 * nr8]int32
 		}
 		return
 	}
+	if avx2i8 && kq > 0 {
+		_ = ap[(mr8-1)*lda+kq*4-1]
+		_ = bp[kq*nr8*4-1]
+		microKernelAVX2I8(kq, &ap[0], lda, &bp[0], &tile[0])
+		return
+	}
 	microKernel8Go(kq, ap, lda, bp, tile)
 }
 
@@ -160,7 +200,7 @@ func microKernelVNNIDeq(kq int, ap *uint8, lda int, bp *int8, c *float32, ldc in
 // AVX-VNNI or AVX-512 VNNI kernel: the caller then goes through
 // microKernel8.
 func microKernel8Deq(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) bool {
-	if !(vnni || vnni512) || kq == 0 {
+	if !Int8Fast() || kq == 0 {
 		return false
 	}
 	_ = ap[(mr8-1)*lda+kq*4-1]
@@ -173,11 +213,35 @@ func microKernel8Deq(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc in
 	if accumulate {
 		acc = 1
 	}
+	if avx2i8 {
+		microKernelAVX2I8Deq(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
+		return true
+	}
 	if vnni512 {
 		microKernelVNNI512Deq(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
 	} else {
 		microKernelVNNIDeq(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
 	}
+	return true
+}
+
+// microKernel8DeqCentered is microKernel8Deq for a zc that is exactly
+// 128·Σb of each column of the panel, as PackB8 computes it: the AVX2
+// kernel then skips summing the panel.
+func microKernel8DeqCentered(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) bool {
+	if !avx2i8 || kq == 0 {
+		return microKernel8Deq(kq, ap, lda, bp, c, ldc, sb, zc, sa, accumulate)
+	}
+	_ = ap[(mr8-1)*lda+kq*4-1]
+	_ = bp[kq*nr8*4-1]
+	_ = c[(mr8-1)*ldc+nr8-1]
+	_ = sb[nr8-1]
+	_ = sa[mr8-1]
+	acc := 0
+	if accumulate {
+		acc = 1
+	}
+	microKernelAVX2I8DeqC(kq, &ap[0], lda, &bp[0], &c[0], ldc, &sb[0], &zc[0], &sa[0], acc)
 	return true
 }
 

@@ -14,6 +14,9 @@ func microKernel(kb int, ap, bp, tile []float32, nr int) {
 // Int8Fast reports whether MatMul8 has a hardware kernel.
 func Int8Fast() bool { return false }
 
+// Int8Kernel names the int8 kernel in use, "" without one.
+func Int8Kernel() string { return "" }
+
 func microKernel8(kq int, ap []uint8, lda int, bp []int8, tile *[mr8 * nr8]int32) {
 	microKernel8Go(kq, ap, lda, bp, tile)
 }
@@ -55,4 +58,10 @@ func edge8Panels() int { return 0 }
 
 func microKernel8Deq3(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) {
 	panic("linalg: no edge int8 kernel")
+}
+
+// microKernel8DeqCentered is microKernel8Deq for a zc that is exactly
+// 128·Σb of each column of the panel.
+func microKernel8DeqCentered(kq int, ap []uint8, lda int, bp []int8, c []float32, ldc int, sb, zc, sa []float32, accumulate bool) bool {
+	return microKernel8Deq(kq, ap, lda, bp, c, ldc, sb, zc, sa, accumulate)
 }

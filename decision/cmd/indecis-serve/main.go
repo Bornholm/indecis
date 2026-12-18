@@ -54,7 +54,7 @@ func main() {
 	threads := flag.Int("threads", 0, "cores at most per request (0: all for a text model, where a batch under 32 positions uses a single one anyway; one for an image model)")
 	maxPixels := flag.Int("max-pixels", decision.DefaultMaxImagePixels, "image models: largest image accepted, in pixels")
 	maxBody := flag.Int("max-body", 0, "largest request body, in MiB (0: 4, or 24 when an image model is served, enough for a 16-megapixel JPEG in base64)")
-	int8 := flag.Bool("int8", true, "layers in int8 if the processor has AVX-VNNI or AVX-512 VNNI")
+	int8 := flag.Bool("int8", true, "layers in int8 if the processor has AVX2 (fastest with AVX-VNNI or AVX-512 VNNI)")
 	cache := flag.Int("embed-cache", 4096, "option embeddings kept in cache (open questions)")
 	maxConcurrent := flag.Int("max-concurrent", runtime.GOMAXPROCS(0), "decisions in flight at most, others wait (0: no bound)")
 	batching := flag.Bool("batching", false, "group the computation of simultaneous requests (a few % gain on short requests, more memory; also raise -max-concurrent)")

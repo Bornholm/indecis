@@ -171,7 +171,7 @@ func MatMul8N(c, a []float32, b *PackedB8, m int, accumulate bool, limit int) {
 				cols := min(nr8, n-j0)
 				bp := b.data[pj*kq*nr8*4 : (pj+1)*kq*nr8*4]
 				if rows == mr8 && cols == nr8 &&
-					microKernel8Deq(kq, ap, lda, bp, c[i0*n+j0:], n, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate) {
+					microKernel8DeqCentered(kq, ap, lda, bp, c[i0*n+j0:], n, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate) {
 					continue
 				}
 				if cols == nr8 && Int8Fast() {
@@ -182,7 +182,7 @@ func MatMul8N(c, a []float32, b *PackedB8, m int, accumulate bool, limit int) {
 							copy(edge[r*nr8:(r+1)*nr8], c[(i0+r)*n+j0:])
 						}
 					}
-					if microKernel8Deq(kq, ap, lda, bp, edge[:], nr8, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate) {
+					if microKernel8DeqCentered(kq, ap, lda, bp, edge[:], nr8, b.scale[j0:], b.zc[j0:], sa[i0:], accumulate) {
 						for r := 0; r < rows; r++ {
 							copy(c[(i0+r)*n+j0:(i0+r)*n+j0+nr8], edge[r*nr8:(r+1)*nr8])
 						}
