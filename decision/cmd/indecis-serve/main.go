@@ -138,15 +138,8 @@ func main() {
 	}
 	// What the models compute with: -int8 has no effect without an int8
 	// kernel, and nothing else says so once the server runs.
-	hw := indecis.DetectHardware()
-	kernel := "none: float32"
-	switch {
-	case !*int8:
-		kernel = "off: float32"
-	case hw.Int8:
-		kernel = hw.Int8Kernel
-	}
-	log.Info("compute", "arch", hw.Arch, "simd bits", hw.VectorBits, "int8 kernel", kernel)
+	simd, kernel := computeInfo(indecis.DetectHardware(), *int8)
+	log.Info("compute", "arch", runtime.GOARCH, "simd", simd, "int8 kernel", kernel)
 	switch {
 	case *maxBody > 0:
 		s.MaxRequestSize = int64(*maxBody) << 20
@@ -209,4 +202,27 @@ func memory() string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// computeInfo describes, for the startup log, the SIMD the binary runs
+// with and the int8 kernel of the models, as indecis check does: the
+// image has no shell to run it in.
+func computeInfo(hw indecis.Hardware, int8 bool) (simd, kernel string) {
+	switch {
+	case !hw.SIMD:
+		simd = "not compiled in"
+	case hw.SIMDEmulated:
+		simd = "emulated"
+	default:
+		simd = fmt.Sprintf("%d-bit", hw.VectorBits)
+	}
+	switch {
+	case !int8:
+		kernel = "off: float32"
+	case hw.Int8:
+		kernel = hw.Int8Kernel
+	default:
+		kernel = "none: float32"
+	}
+	return simd, kernel
 }
