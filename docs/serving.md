@@ -56,7 +56,7 @@ The image listens on `:8080`; a later `-addr` replaces it.
 | `-addr` | `127.0.0.1:8080` | listen address |
 | `-api-key` | none | requires `Authorization: Bearer <key>` (or `INDECIS_API_KEY`) |
 | `-threads` | 0 | maximum cores per request: 0 means all for a text model (a text under 1,024 tokens uses one anyway) and one for an image model |
-| `-int8` | true | int8 compute if the CPU has AVX2 (fastest with AVX-VNNI or AVX-512 VNNI) |
+| `-int8` | true | int8 compute if the CPU has AVX2 (fastest with AVX-VNNI or AVX-512 VNNI); the `compute` line logged at startup names the kernel in use, or says `float32`, for text and image models alike |
 | `-max-len` | the model's | tokens read per text |
 | `-max-concurrent` | number of cores | decisions in progress; the others wait |
 | `-memory-limit` | none | soft memory limit, in MiB |

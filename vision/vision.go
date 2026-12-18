@@ -25,6 +25,7 @@ import (
 
 	"github.com/bornholm/indecis"
 	"github.com/bornholm/indecis/internal/siglip"
+	"github.com/bornholm/indecis/linalg"
 	"github.com/bornholm/indecis/tokenizer"
 )
 
@@ -60,7 +61,9 @@ type config struct {
 type Option func(*config)
 
 // WithInt8 computes most layer products in int8 when the processor has
-// AVX-VNNI. On Imagenette, zero-shot accuracy is unchanged.
+// an int8 kernel (indecis.DetectHardware().Int8); without one, the option
+// has no effect, as for a text model. On Imagenette, zero-shot accuracy
+// is unchanged.
 func WithInt8() Option { return func(c *config) { c.int8 = true } }
 
 // WithThreads spreads one image over n cores (default 1; 0: all). The
@@ -91,7 +94,9 @@ func Load(dir string, opts ...Option) (*Model, error) {
 		}
 		dir = man.Backbone
 	}
-	m, err := siglip.Load(dir, c.int8)
+	// Without a hardware kernel, the portable int8 product is much slower
+	// than the float32 one.
+	m, err := siglip.Load(dir, c.int8 && linalg.Int8Fast())
 	if err != nil {
 		return nil, err
 	}
