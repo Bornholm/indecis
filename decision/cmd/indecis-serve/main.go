@@ -136,6 +136,17 @@ func main() {
 		}
 		log.Info("model loaded", "name", name, "dir", dir, "paired", m.Paired(), "memory", memory())
 	}
+	// What the models compute with: -int8 has no effect without an int8
+	// kernel, and nothing else says so once the server runs.
+	hw := indecis.DetectHardware()
+	kernel := "none: float32"
+	switch {
+	case !*int8:
+		kernel = "off: float32"
+	case hw.Int8:
+		kernel = hw.Int8Kernel
+	}
+	log.Info("compute", "arch", hw.Arch, "simd bits", hw.VectorBits, "int8 kernel", kernel)
 	switch {
 	case *maxBody > 0:
 		s.MaxRequestSize = int64(*maxBody) << 20
