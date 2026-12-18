@@ -219,3 +219,10 @@ func TestMatMul8MatchesPortable(t *testing.T) {
 		}
 	}
 }
+
+// Int8Kernel names a kernel exactly when one is active.
+func TestInt8KernelNamed(t *testing.T) {
+	if (Int8Kernel() != "") != Int8Fast() {
+		t.Fatalf("Int8Kernel() = %q, Int8Fast() = %v", Int8Kernel(), Int8Fast())
+	}
+}
