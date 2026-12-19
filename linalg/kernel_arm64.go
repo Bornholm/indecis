@@ -44,6 +44,17 @@ func microKernel(kb int, ap, bp, tile []float32, nr int) {
 	microKernelGo(kb, ap, bp, tile, nr)
 }
 
+// microKernelC computes a full tile straight into C; no kernel does here.
+func microKernelC(kb int, ap, bp, c []float32, ldc int, accumulate bool) bool { return false }
+
+// microKernelCL computes a full tile from an A read in place; no kernel
+// does here.
+func microKernelCL(kb int, a []float32, lda int, bp, c []float32, ldc int, accumulate bool) bool {
+	return false
+}
+
+func directA() bool { return false }
+
 //go:noescape
 func microKernelDot(kq int, ap *uint8, lda int, bp *int8, tile *int32)
 

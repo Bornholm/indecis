@@ -17,6 +17,7 @@
 package linalg
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 )
@@ -26,6 +27,10 @@ const (
 	kc = 256 // depth of a k block: a B panel fits in L1/L2
 	mc = 72  // rows of A per task (multiple of mr)
 	nc = 256 // columns of C per task (rounded to a multiple of nr)
+
+	// Columns of C up to which a k block of the packed B (l2Cols·kc
+	// floats, 512 KB) fits in a core's L2 cache.
+	l2Cols = 512
 
 	// Minimum multiply-adds per worker (~0.2 ms on AVX2).
 	macsPerWorker = 8 << 20
@@ -91,74 +96,124 @@ type gemm struct {
 	transA, transB bool
 	accumulate     bool
 	nr             int
-	ncr            int // nc rounded to a multiple of nr
+	mcr            int // rows of C per task (multiple of mr)
+	ncr            int // columns of C per task (multiple of nr)
 
-	// current k block
-	pc, kb int
-	bpack  []float32
-	// pre, if set, provides B already packed.
-	pre *PackedB
+	// pre, if set, provides B already packed; otherwise bbuf holds it, one
+	// block of panels·nr·kc elements per kc slice of k.
+	pre    *PackedB
+	bbuf   []float32
+	panels int
 
 	tasksM, tasksN int
 	next           atomic.Int64
 }
 
+// run packs B once, then hands out regions of C: a task owns its rows and
+// columns and walks the kc blocks of k itself, in order. The goroutines
+// are started once per product, not once per k block: a weight gradient
+// (k is the number of tokens of the batch) has dozens of blocks, each
+// well under a millisecond. Each element of C still sums the blocks in
+// the same order, whoever computes it.
 func (g *gemm) run(limit int) {
-	g.ncr = (nc + g.nr - 1) / g.nr * g.nr
-	g.tasksM = (g.m + mc - 1) / mc
 	// As many workers as the computation justifies: launching and
 	// synchronizing a goroutine costs more than a few million
 	// multiplications. A single sentence (28 tokens) thus runs twice as
 	// fast on one core as spread over fourteen.
 	active := min(limit, max(1, g.m*g.n*g.k/macsPerWorker))
-	// Few rows: split the columns more finely to keep the chosen workers
-	// busy.
-	if g.tasksM < active && active > 1 {
+	g.mcr = mc
+	g.ncr = (g.n + g.nr - 1) / g.nr * g.nr
+	if active > 1 {
 		// Four tasks per worker: on a hybrid processor, the slow cores
-		// (E, LP-E) only pick up a small share.
-		want := (4*active + g.tasksM - 1) / g.tasksM
-		cols := (g.n + want - 1) / want
-		g.ncr = max(g.nr, (cols+g.nr-1)/g.nr*g.nr)
+		// (E, LP-E) only pick up a small share. With enough rows, a task
+		// holds all the columns and packs its rows of A once. With fewer,
+		// the rows are cut finer as long as a k block of the packed B
+		// stays in the L2 cache (narrow C): a task walks it once per k
+		// block. For a wide C the columns are split too, into regions
+		// about as many rows as columns: thin regions would either read
+		// all of B for a few rows or pack the same rows of A many times.
+		want := 4 * active
+		if (g.m+mc-1)/mc < want {
+			if g.n <= l2Cols {
+				g.mcr = min(mc, max(mr, g.m/want/mr*mr))
+			} else {
+				side := int(math.Sqrt(float64(g.m) * float64(g.n) / float64(want)))
+				g.mcr = min(mc, max(2*mr, side/mr*mr))
+			}
+			if tasksM := (g.m + g.mcr - 1) / g.mcr; tasksM < want {
+				split := (want + tasksM - 1) / tasksM
+				cols := (g.n + split - 1) / split
+				g.ncr = max(g.nr, (cols+g.nr-1)/g.nr*g.nr)
+			}
+		}
 	}
+	g.tasksM = (g.m + g.mcr - 1) / g.mcr
 	g.tasksN = (g.n + g.ncr - 1) / g.ncr
-
-	if g.pre == nil {
-		panels := (g.n + g.nr - 1) / g.nr
-		g.bpack = getBuf(panels * g.nr * min(kc, g.k))
-		defer putBuf(g.bpack)
-	}
-
 	workers := min(active, g.tasksM*g.tasksN)
 
-	for g.pc = 0; g.pc < g.k; g.pc += kc {
-		g.kb = min(kc, g.k-g.pc)
-		if g.pre != nil {
-			g.bpack = g.pre.blocks[g.pc/kc]
-		} else {
-			g.packB()
+	if g.pre == nil {
+		g.panels = (g.n + g.nr - 1) / g.nr
+		blocks := (g.k + kc - 1) / kc
+		g.bbuf = getBBuf(blocks * g.panels * g.nr * kc)
+		defer putBBuf(g.bbuf)
+		g.fanOut(min(workers, blocks*((g.panels+packPanels-1)/packPanels)), (*gemm).packBWork)
+	}
+	g.fanOut(workers, (*gemm).work)
+}
+
+// fanOut runs fn on workers goroutines, the calling one included, and
+// waits for them. Without closures: see the package comment.
+func (g *gemm) fanOut(workers int, fn func(*gemm)) {
+	g.next.Store(0)
+	if workers <= 1 {
+		fn(g)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for w := 1; w < workers; w++ {
+		go g.worker(&wg, fn)
+	}
+	fn(g)
+	wg.Wait()
+}
+
+func (g *gemm) worker(wg *sync.WaitGroup, fn func(*gemm)) {
+	defer wg.Done()
+	fn(g)
+}
+
+// packPanels is the number of B panels a packing task takes.
+const packPanels = 16
+
+// packBWork packs slices of packPanels panels of a k block until none
+// remain.
+func (g *gemm) packBWork() {
+	chunks := (g.panels + packPanels - 1) / packPanels
+	total := int64((g.k + kc - 1) / kc * chunks)
+	for {
+		t := g.next.Add(1) - 1
+		if t >= total {
+			return
 		}
-		g.next.Store(0)
-		if workers == 1 {
-			g.work()
-			continue
-		}
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for range workers {
-			go g.worker(&wg)
-		}
-		wg.Wait()
+		p, ch := int(t)/chunks, int(t)%chunks
+		kb := min(kc, g.k-p*kc)
+		g.packB(g.block(p), p*kc, kb, ch*packPanels*g.nr, min((ch+1)*packPanels*g.nr, g.n))
 	}
 }
 
-func (g *gemm) worker(wg *sync.WaitGroup) {
-	defer wg.Done()
-	g.work()
+// block returns the packed B of the p-th kc slice of k.
+func (g *gemm) block(p int) []float32 {
+	if g.pre != nil {
+		return g.pre.blocks[p]
+	}
+	off := p * g.panels * g.nr * kc
+	return g.bbuf[off : off+g.panels*g.nr*min(kc, g.k-p*kc)]
 }
 
 // work processes tasks (row block × column block) until exhausted.
 func (g *gemm) work() {
-	apack := getBuf(mc * g.kb)
+	apack := getBuf((g.mcr + mr - 1) / mr * mr * min(kc, g.k))
 	tile := getBuf(mr * g.nr)
 	defer putBuf(apack)
 	defer putBuf(tile)
@@ -170,24 +225,44 @@ func (g *gemm) work() {
 			return
 		}
 		ti, tj := int(t)/g.tasksN, int(t)%g.tasksN
-		i0, i1 := ti*mc, min(ti*mc+mc, g.m)
+		i0, i1 := ti*g.mcr, min(ti*g.mcr+g.mcr, g.m)
 		j0, j1 := tj*g.ncr, min(tj*g.ncr+g.ncr, g.n)
-		g.packA(apack, i0, i1)
-		g.compute(apack, tile, i0, i1, j0, j1)
+		// The full tiles read an A that is not transposed where it is:
+		// only the rows of an incomplete last panel are packed. A partial
+		// last panel of columns goes through the packed A.
+		direct := !g.transA && g.n%g.nr == 0 && directA()
+		for p, pc := 0, 0; pc < g.k; p, pc = p+1, pc+kc {
+			kb := min(kc, g.k-pc)
+			if !direct {
+				g.packA(apack, i0, i1, pc, kb)
+			} else if full := i0 + (i1-i0)/mr*mr; full < i1 {
+				g.packA(apack[(full-i0)*kb:], full, i1, pc, kb)
+			}
+			g.compute(apack, tile, g.block(p), i0, i1, j0, j1, pc, kb, pc == 0 && !g.accumulate, direct)
+		}
 	}
 }
 
-// compute chains the micro-kernels over the block [i0,i1)×[j0,j1).
-func (g *gemm) compute(apack, tile []float32, i0, i1, j0, j1 int) {
-	nr, kb := g.nr, g.kb
-	store := g.pc == 0 && !g.accumulate
+// compute chains the micro-kernels over the block [i0,i1)×[j0,j1) for the
+// k block [pc,pc+kb), packed in apack and bpack. A full tile goes
+// straight into C when the kernel can, reading A in place if direct (see
+// work); the others pass through tile.
+func (g *gemm) compute(apack, tile, bpack []float32, i0, i1, j0, j1, pc, kb int, store, direct bool) {
+	nr := g.nr
 	for j := j0; j < j1; j += nr {
-		bp := g.bpack[(j/nr)*nr*kb : (j/nr+1)*nr*kb]
+		bp := bpack[(j/nr)*nr*kb : (j/nr+1)*nr*kb]
 		cols := min(nr, j1-j)
 		for i := i0; i < i1; i += mr {
-			ap := apack[((i-i0)/mr)*mr*kb : ((i-i0)/mr+1)*mr*kb]
-			microKernel(kb, ap, bp, tile, nr)
 			rows := min(mr, i1-i)
+			if direct && rows == mr {
+				microKernelCL(kb, g.a[i*g.k+pc:], g.k, bp, g.c[i*g.n+j:], g.n, !store)
+				continue
+			}
+			ap := apack[((i-i0)/mr)*mr*kb : ((i-i0)/mr+1)*mr*kb]
+			if rows == mr && cols == nr && microKernelC(kb, ap, bp, g.c[i*g.n+j:], g.n, !store) {
+				continue
+			}
+			microKernel(kb, ap, bp, tile, nr)
 			for r := 0; r < rows; r++ {
 				dst := g.c[(i+r)*g.n+j : (i+r)*g.n+j+cols]
 				src := tile[r*nr : r*nr+cols]
@@ -206,18 +281,39 @@ func (g *gemm) compute(apack, tile []float32, i0, i1, j0, j1 int) {
 // packA copies rows [i0,i1) × columns [pc,pc+kb) of op(A) into panels of
 // mr rows: panel p, depth q -> apack[p·mr·kb + q·mr + r].
 // Rows beyond m are padded with zeros.
-func (g *gemm) packA(apack []float32, i0, i1 int) {
-	kb, pc := g.kb, g.pc
+func (g *gemm) packA(apack []float32, i0, i1, pc, kb int) {
+	if g.transA {
+		// A stored k×m: op(A)[i][q] = A[q][i]. One pass over each stored
+		// row, whose elements [i0,i1) are contiguous, spread over the
+		// panels.
+		full := (i1 - i0) / mr
+		for q := 0; q < kb; q++ {
+			src := g.a[(pc+q)*g.m+i0 : (pc+q)*g.m+i1]
+			for p := 0; p < full; p++ {
+				// Element by element: an array assignment calls memmove.
+				d, v := (*[mr]float32)(apack[p*mr*kb+q*mr:]), (*[mr]float32)(src[p*mr:])
+				d[0], d[1], d[2], d[3], d[4], d[5] = v[0], v[1], v[2], v[3], v[4], v[5]
+			}
+			if rest := src[full*mr:]; len(rest) > 0 {
+				d := apack[full*mr*kb+q*mr : full*mr*kb+q*mr+mr]
+				copy(d, rest)
+				clear(d[len(rest):])
+			}
+		}
+		return
+	}
 	for i := i0; i < i1; i += mr {
 		dst := apack[((i-i0)/mr)*mr*kb : ((i-i0)/mr+1)*mr*kb]
 		rows := min(mr, i1-i)
-		if g.transA {
-			// A stored k×m: op(A)[i][q] = A[q][i]
-			for q := 0; q < kb; q++ {
-				src := g.a[(pc+q)*g.m+i : (pc+q)*g.m+i+rows]
-				d := dst[q*mr : q*mr+mr]
-				copy(d, src)
-				clear(d[rows:])
+		if rows == mr {
+			// The six rows at once: one pass over dst.
+			a := g.a[i*g.k+pc:]
+			k := g.k
+			s0, s1, s2 := a[:kb], a[k:k+kb], a[2*k:2*k+kb]
+			s3, s4, s5 := a[3*k:3*k+kb], a[4*k:4*k+kb], a[5*k:5*k+kb]
+			for q := range kb {
+				d := (*[mr]float32)(dst[q*mr:])
+				d[0], d[1], d[2], d[3], d[4], d[5] = s0[q], s1[q], s2[q], s3[q], s4[q], s5[q]
 			}
 			continue
 		}
@@ -236,12 +332,13 @@ func (g *gemm) packA(apack []float32, i0, i1 int) {
 	}
 }
 
-// packB copies rows [pc,pc+kb) of op(B), all columns, into panels of nr
-// columns: panel p, depth q -> bpack[p·nr·kb + q·nr + c].
-func (g *gemm) packB() {
-	nr, kb, pc := g.nr, g.kb, g.pc
-	for j := 0; j < g.n; j += nr {
-		dst := g.bpack[(j/nr)*nr*kb : (j/nr+1)*nr*kb]
+// packB copies rows [pc,pc+kb) of op(B), columns [j0,j1) (j0 a multiple
+// of nr), into panels of nr columns: panel p, depth q ->
+// bpack[p·nr·kb + q·nr + c].
+func (g *gemm) packB(bpack []float32, pc, kb, j0, j1 int) {
+	nr := g.nr
+	for j := j0; j < j1; j += nr {
+		dst := bpack[(j/nr)*nr*kb : (j/nr+1)*nr*kb]
 		cols := min(nr, g.n-j)
 		if g.transB {
 			// B stored n×k: op(B)[q][j] = B[j][q]
@@ -285,11 +382,11 @@ func PackB(b []float32, k, n int, transB bool) *PackedB {
 	p := &PackedB{k: k, n: n, nr: nr()}
 	g := &gemm{b: b, k: k, n: n, transB: transB, nr: p.nr}
 	panels := (n + p.nr - 1) / p.nr
-	for g.pc = 0; g.pc < k; g.pc += kc {
-		g.kb = min(kc, k-g.pc)
-		g.bpack = make([]float32, panels*p.nr*g.kb)
-		g.packB()
-		p.blocks = append(p.blocks, g.bpack)
+	for pc := 0; pc < k; pc += kc {
+		kb := min(kc, k-pc)
+		blk := make([]float32, panels*p.nr*kb)
+		g.packB(blk, pc, kb, 0, n)
+		p.blocks = append(p.blocks, blk)
 	}
 	return p
 }
@@ -369,4 +466,19 @@ func getBuf(n int) []float32 {
 
 func putBuf(b []float32) {
 	bufPool.Put(&b)
+}
+
+// bbufPool holds the buffers of a whole packed B, much larger than the
+// per-worker buffers of bufPool.
+var bbufPool sync.Pool
+
+func getBBuf(n int) []float32 {
+	if p, ok := bbufPool.Get().(*[]float32); ok && cap(*p) >= n {
+		return (*p)[:n]
+	}
+	return make([]float32, n)
+}
+
+func putBBuf(b []float32) {
+	bbufPool.Put(&b)
 }

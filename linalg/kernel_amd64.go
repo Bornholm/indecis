@@ -69,6 +69,51 @@ func microKernel(kb int, ap, bp, tile []float32, nr int) {
 }
 
 //go:noescape
+func microKernelAVX2C(kb int, ap, bp, c *float32, ldc int, accumulate int)
+
+// microKernelC computes a full mr×nr tile straight into C, whose rows are
+// ldc elements apart, added to what is there if accumulate. It reports
+// false, having done nothing, without a kernel that can.
+func microKernelC(kb int, ap, bp, c []float32, ldc int, accumulate bool) bool {
+	if !avx2 || kb == 0 {
+		return false
+	}
+	_ = ap[kb*mr-1]
+	_ = bp[kb*16-1]
+	_ = c[(mr-1)*ldc+15]
+	acc := 0
+	if accumulate {
+		acc = 1
+	}
+	microKernelAVX2C(kb, &ap[0], &bp[0], &c[0], ldc, acc)
+	return true
+}
+
+//go:noescape
+func microKernelAVX2CL(kb int, ap *float32, lda int, bp, c *float32, ldc int, accumulate int)
+
+// microKernelCL is microKernelC reading A in place: the mr rows of the
+// tile are lda elements apart in a, each with its kb values contiguous.
+func microKernelCL(kb int, a []float32, lda int, bp, c []float32, ldc int, accumulate bool) bool {
+	if !avx2 || kb == 0 {
+		return false
+	}
+	_ = a[(mr-1)*lda+kb-1]
+	_ = bp[kb*16-1]
+	_ = c[(mr-1)*ldc+15]
+	acc := 0
+	if accumulate {
+		acc = 1
+	}
+	microKernelAVX2CL(kb, &a[0], lda, &bp[0], &c[0], ldc, acc)
+	return true
+}
+
+// directA reports whether the kernels can read an A that is not
+// transposed where it is (microKernelCL).
+func directA() bool { return avx2 }
+
+//go:noescape
 func microKernelVNNI(kq int, ap *uint8, lda int, bp *int8, tile *int32)
 
 // vnni reports whether the int8 AVX-VNNI micro-kernel (VEX form) can be

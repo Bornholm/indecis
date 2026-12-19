@@ -2,7 +2,11 @@
 // sparse variant for embedding tables.
 package optim
 
-import "math"
+import (
+	"math"
+
+	"github.com/bornholm/indecis/linalg"
+)
 
 // Dense is a dense parameter and its gradient.
 type Dense struct {
@@ -107,7 +111,12 @@ func (o *AdamW) Step(lr float64, dense []Dense, sparse []Sparse) {
 		if p.Decay {
 			decay = 1 - lr*c.WeightDecay
 		}
-		update(p.W, p.G, o.m[i], o.v[i], decay, stepSize, sqrtBC2, c)
+		m, v := o.m[i], o.v[i]
+		// Each weight is updated on its own: the slices change nothing
+		// to the result.
+		linalg.Parallel(len(p.W), grain, func(lo, hi int) {
+			update(p.W[lo:hi], p.G[lo:hi], m[lo:hi], v[lo:hi], decay, stepSize, sqrtBC2, c)
+		})
 	}
 	for i, p := range sparse {
 		for id, g := range p.Rows {
@@ -122,6 +131,10 @@ func (o *AdamW) Step(lr float64, dense []Dense, sparse []Sparse) {
 		}
 	}
 }
+
+// grain is the number of weights of a parallel slice, and of a partial sum
+// of the gradient norm.
+const grain = 1 << 16
 
 // update follows the operation order of PyTorch's "for-loop"
 // implementation, so that rounding matches.
@@ -142,11 +155,17 @@ func update(w, g, m, v []float32, decay, stepSize, sqrtBC2 float64, c Config) {
 // ClipGradNorm scales the global L2 norm of the gradients down to maxNorm if
 // it exceeds it, and returns the norm before clipping.
 func ClipGradNorm(maxNorm float64, dense []Dense, sparse []Sparse) float64 {
+	// The squares are summed in fixed slices, then the slices in order:
+	// the norm does not depend on the number of cores.
 	var sq float64
 	for _, p := range dense {
-		for _, g := range p.G {
-			sq += float64(g) * float64(g)
-		}
+		sq += linalg.Partials(len(p.G), grain, 1, func(lo, hi int, acc []float64) {
+			var s float64
+			for _, g := range p.G[lo:hi] {
+				s += float64(g) * float64(g)
+			}
+			acc[0] = s
+		})[0]
 	}
 	for _, p := range sparse {
 		for _, row := range p.Rows {
@@ -161,9 +180,11 @@ func ClipGradNorm(maxNorm float64, dense []Dense, sparse []Sparse) float64 {
 	}
 	coef := float32(maxNorm / (norm + 1e-6))
 	for _, p := range dense {
-		for j := range p.G {
-			p.G[j] *= coef
-		}
+		linalg.Parallel(len(p.G), grain, func(lo, hi int) {
+			for j := lo; j < hi; j++ {
+				p.G[j] *= coef
+			}
+		})
 	}
 	for _, p := range sparse {
 		for _, row := range p.Rows {

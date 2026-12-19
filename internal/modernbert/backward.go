@@ -41,6 +41,9 @@ func (m *Model) EnableGrad() *Grads {
 			p.G = make([]float32, len(p.W))
 		}
 	}
+	if m.scratch == nil {
+		m.scratch = &scratch{}
+	}
 	return &Grads{Emb: SparseGrad{Width: m.Cfg.Hidden, Rows: map[int32][]float32{}}}
 }
 
@@ -59,15 +62,19 @@ func (m *Model) Backward(s *State, dHidden []float32, g *Grads) {
 	H := cfg.Hidden
 	N := s.N
 
-	dx := make([]float32, N*H)
+	sc := m.scratch
+	dx := sc.zero(N * H)
 	layerNormBackward(dx, dHidden, m.FinalNorm.W, m.FinalNorm.G, N, H, &s.final)
 
 	for l := cfg.Layers - 1; l >= 0; l-- {
-		dx = m.layerBackward(l, s, dx)
+		dIn := m.layerBackward(l, s, dx)
+		sc.put(dx)
+		dx = dIn
 	}
 
-	dEmb := make([]float32, N*H)
+	dEmb := sc.zero(N * H)
 	layerNormBackward(dEmb, dx, m.EmbNorm.W, m.EmbNorm.G, N, H, &s.embLN)
+	defer sc.put(dx, dEmb)
 
 	b := s.Batch
 	for bi, n := range b.Lens {
@@ -94,16 +101,19 @@ func (m *Model) layerBackward(l int, s *State, dOut []float32) []float32 {
 	H, I := cfg.Hidden, cfg.Intermediate
 	N := s.N
 
+	sc := m.scratch
+
 	// out = h1 + WoMLP(g)
-	dh1 := append([]float32(nil), dOut...)
-	dg := make([]float32, N*I)
+	dh1 := sc.get(N * H)
+	copy(dh1, dOut)
+	dg := sc.get(N * I)
 	linalg.MatMul(dg, dOut, L.WoMLP.W, N, H, I, false, false, false)
 	linalg.MatMul(L.WoMLP.G, dOut, ls.g, H, N, I, true, false, true)
 
 	// g = gelu(a) ⊙ gate, z = mlpIn · Wiᵀ
-	dz := make([]float32, N*2*I)
+	dz := sc.get(N * 2 * I)
 	gluBackward(dz, dg, ls.z, N, I)
-	dMLPIn := make([]float32, N*H)
+	dMLPIn := sc.get(N * H)
 	linalg.MatMul(dMLPIn, dz, L.Wi.W, N, 2*I, H, false, false, false)
 	linalg.MatMul(L.Wi.G, dz, ls.mlpIn, 2*I, N, H, true, false, true)
 
@@ -111,26 +121,26 @@ func (m *Model) layerBackward(l int, s *State, dOut []float32) []float32 {
 	layerNormBackward(dh1, dMLPIn, L.MLPNorm.W, L.MLPNorm.G, N, H, &ls.mlpLN)
 
 	// h1 = in + Wo(ctx)
-	dIn := append([]float32(nil), dh1...)
-	dCtx := make([]float32, N*H)
+	dIn := sc.get(N * H)
+	copy(dIn, dh1)
+	dCtx := sc.get(N * H)
 	linalg.MatMul(dCtx, dh1, L.Wo.W, N, H, H, false, false, false)
 	linalg.MatMul(L.Wo.G, dh1, ls.ctx, H, N, H, true, false, true)
 
-	dqkv := make([]float32, N*3*H)
+	dqkv := sc.zero(N * 3 * H) // the padding rows are not written
 	m.attentionBackward(l, s, dCtx, dqkv)
 
 	// qkv = attnIn · Wqkvᵀ
-	dAttnIn := make([]float32, N*H)
+	dAttnIn := sc.get(N * H)
 	linalg.MatMul(dAttnIn, dqkv, L.Wqkv.W, N, 3*H, H, false, false, false)
 	linalg.MatMul(L.Wqkv.G, dqkv, ls.attnIn, 3*H, N, H, true, false, true)
 
 	if L.AttnNorm == nil {
-		for i, v := range dAttnIn {
-			dIn[i] += v
-		}
+		addRows(dIn, dAttnIn, N, H)
 	} else {
 		layerNormBackward(dIn, dAttnIn, L.AttnNorm.W, L.AttnNorm.G, N, H, &ls.attnLN)
 	}
+	sc.put(dh1, dg, dz, dMLPIn, dCtx, dqkv, dAttnIn)
 	return dIn
 }
 

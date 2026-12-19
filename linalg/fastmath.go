@@ -25,6 +25,14 @@ func erf32(x float32) float32 {
 
 func geluScalar(x float32) float32 { return 0.5 * x * (1 + erf32(x*0.7071067811865476)) }
 
+// geluBackwardScalar returns d·b·gelu'(x) and d·gelu(x), with
+// gelu'(x) = Φ(x) + x·φ(x), rounded as the SIMD version.
+func geluBackwardScalar(d, x, b float32) (da, db float32) {
+	cdf := 0.5 * (1 + erf32(x*0.7071067811865476))
+	e := exp32(max(x*x*-0.5, -87.3))
+	return d * b * (x*(e*0.3989422804014327) + cdf), d * (x * cdf)
+}
+
 // geluTanhScalar is the tanh approximation of GELU (PyTorch's "tanh" GELU),
 // written x * sigmoid(2u) with u = sqrt(2/pi) * (x + 0.044715 x^3).
 func geluTanhScalar(x float32) float32 {

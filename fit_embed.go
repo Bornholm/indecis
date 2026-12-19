@@ -415,6 +415,8 @@ func (m *Model) choiceStep(b ChoiceBatch, scale float64, symmetric bool, tc *emb
 	}
 	m.enc.Backward(ts, m.enc.PoolBackward(unnorm(da, a, an, nt), tb), grads)
 	m.enc.Backward(cs, m.enc.PoolBackward(unnorm(dc, c, cn, nc), cb), grads)
+	ts.Release()
+	cs.Release()
 	tokens := 0
 	for _, n := range tb.Lens {
 		tokens += n

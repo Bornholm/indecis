@@ -401,6 +401,7 @@ func (m *Model) trainStep(batch []*encoded, grads *modernbert.Grads, opts TrainO
 		loss += m.hiddenLossGrad(batch, s.Hidden, dHidden, b.T, tc, opts.DistillHidden)
 	}
 	m.enc.Backward(s, dHidden, grads)
+	s.Release()
 	return loss, tokens, nil
 }
 
