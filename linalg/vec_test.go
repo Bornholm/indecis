@@ -41,6 +41,22 @@ func TestVectorOps(t *testing.T) {
 			}
 		}
 
+		da, db := make([]float32, n), make([]float32, n)
+		up := make([]float32, n) // the upstream gradient, unrelated to b
+		for i := range up {
+			up[i] = float32(math.Cos(float64(3*i+1))) * 2
+		}
+		GeluMulBackward(da, db, up, x, b)
+		for i := range da {
+			xv, bv, dv := float64(x[i]), float64(b[i]), float64(up[i])
+			cdf := 0.5 * (1 + math.Erf(xv/math.Sqrt2))
+			wa := dv * bv * (cdf + xv*math.Exp(-0.5*xv*xv)/math.Sqrt(2*math.Pi))
+			wb := dv * xv * cdf
+			if math.Abs(float64(da[i])-wa) > 1e-5*(1+math.Abs(wa)) || math.Abs(float64(db[i])-wb) > 1e-5*(1+math.Abs(wb)) {
+				t.Fatalf("n=%d GeluMulBackward[%d] %v %v, want %v %v", n, i, da[i], db[i], wa, wb)
+			}
+		}
+
 		GeluTanh(o, x)
 		for i := range o {
 			xv := float64(x[i])

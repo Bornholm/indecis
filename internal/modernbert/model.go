@@ -118,6 +118,9 @@ type Model struct {
 	source  WeightSource // see SetCompact
 	int8    bool         // see SetInt8
 	stats   *mlpStats    // see MLPActivity
+	// scratch recycles the buffers of the training steps, nil outside
+	// training (see EnableGrad and State.Release).
+	scratch *scratch
 }
 
 // Load reads config.json and model.safetensors from dir.

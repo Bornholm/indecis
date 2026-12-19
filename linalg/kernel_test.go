@@ -42,6 +42,73 @@ func TestMicroKernelMatchesReference(t *testing.T) {
 	}
 }
 
+// The kernels that write straight into C (packed A, then A read in place)
+// give the tile of microKernel bit for bit, stored or added, and touch
+// nothing else in C.
+func TestMicroKernelDirectMatchesTile(t *testing.T) {
+	nr := nr()
+	r := rand.New(rand.NewSource(5))
+	if c := randSlice(r, mr*nr); !microKernelC(1, make([]float32, mr), make([]float32, nr), c, nr, false) {
+		// No such kernel here: both must refuse, and leave C alone.
+		want := append([]float32(nil), c...)
+		if microKernelC(3, randSlice(r, 3*mr), randSlice(r, 3*nr), c, nr, true) ||
+			microKernelCL(3, randSlice(r, mr*3), 3, randSlice(r, 3*nr), c, nr, false) {
+			t.Fatal("a kernel writes into C though the first call refused")
+		}
+		for i := range c {
+			if math.Float32bits(c[i]) != math.Float32bits(want[i]) {
+				t.Fatalf("a kernel that refuses changed C[%d]", i)
+			}
+		}
+		return
+	}
+	// The direct kernels are written for 16 columns.
+	if nr != 16 {
+		t.Fatalf("a kernel writes into C with panels of %d columns", nr)
+	}
+	const ldc, lda = 37, 301
+	for _, kb := range []int{1, 2, 3, 7, 8, 9, 63, 255, 256} {
+		ap := randSlice(r, kb*mr+1)[1:]
+		bp := randSlice(r, kb*nr)
+		// The same A, rows lda apart.
+		a := randSlice(r, mr*lda)
+		for q := 0; q < kb; q++ {
+			for i := 0; i < mr; i++ {
+				a[i*lda+q] = ap[q*mr+i]
+			}
+		}
+		tile := make([]float32, mr*nr)
+		microKernel(kb, ap, bp, tile, nr)
+		for _, acc := range []bool{false, true} {
+			// Two more rows than the tile: a kernel must not reach them.
+			base := randSlice(r, (mr+2)*ldc)
+			for name, run := range map[string]func(c []float32) bool{
+				"packed":   func(c []float32) bool { return microKernelC(kb, ap, bp, c, ldc, acc) },
+				"in place": func(c []float32) bool { return microKernelCL(kb, a, lda, bp, c, ldc, acc) },
+			} {
+				c := append([]float32(nil), base...)
+				if !run(c[:mr*ldc]) {
+					t.Fatalf("kb=%d %s: kernel refused", kb, name)
+				}
+				for i := 0; i < mr+2; i++ {
+					for j := 0; j < ldc; j++ {
+						want := base[i*ldc+j]
+						if i < mr && j < nr {
+							want = tile[i*nr+j]
+							if acc {
+								want += base[i*ldc+j]
+							}
+						}
+						if got := c[i*ldc+j]; math.Float32bits(got) != math.Float32bits(want) {
+							t.Fatalf("kb=%d %s acc=%v [%d][%d]: %v, want %v", kb, name, acc, i, j, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // operands8 fills A (6 rows lda apart) and B (a packed panel) by kind:
 // random, or the extremes of the ranges.
 func operands8(r *rand.Rand, kind string, kq, lda int) ([]uint8, []int8) {

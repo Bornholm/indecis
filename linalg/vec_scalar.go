@@ -51,6 +51,12 @@ func GeluMul(o, a, b []float32) {
 	}
 }
 
+func GeluMulBackward(da, db, d, a, b []float32) {
+	for i := range d {
+		da[i], db[i] = geluBackwardScalar(d[i], a[i], b[i])
+	}
+}
+
 func ExpShift(x []float32, m float32) float32 {
 	var sum float32
 	for i, v := range x {

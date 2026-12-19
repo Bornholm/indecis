@@ -44,6 +44,38 @@ type State struct {
 	final  lnCache
 	// Hidden is the encoder output after final_norm, [N, H].
 	Hidden []float32
+
+	// The buffers taken from the model's scratch, see Release.
+	scratch *scratch
+	owned   [][]float32
+}
+
+// buf returns a buffer of n values that Release gives back. It is not
+// zeroed.
+func (s *State) buf(n int) []float32 {
+	b := s.scratch.get(n)
+	if s.scratch != nil {
+		s.owned = append(s.owned, b)
+	}
+	return b
+}
+
+// lnBufs prepares the cache of a LayerNorm over n rows of h values.
+func (s *State) lnBufs(c *lnCache, n, h int) {
+	c.xhat, c.rstd = s.buf(n*h), s.buf(n)
+}
+
+// Release gives the buffers of the pass back to the model, for the next
+// training step: the State, Hidden included, must not be used any more.
+// It does nothing outside training (see EnableGrad), and a State that is
+// not released is simply collected.
+func (s *State) Release() {
+	if s.scratch == nil {
+		return
+	}
+	s.scratch.put(s.owned...)
+	s.scratch.tick()
+	*s = State{}
 }
 
 type layerState struct {
@@ -77,28 +109,31 @@ func (m *Model) Forward(b Batch) (*State, error) {
 		}
 	}
 	m.restoreWeights()
-	s := &State{Batch: b, N: N}
+	s := &State{Batch: b, N: N, scratch: m.scratch}
 
-	s.emb = make([]float32, N*H)
+	s.emb = s.buf(N * H)
 	for r, id := range b.IDs {
 		m.embRow(id, s.emb[r*H:(r+1)*H])
 	}
-	x := make([]float32, N*H)
+	x := s.buf(N * H)
+	s.lnBufs(&s.embLN, N, H)
 	layerNorm(x, s.emb, m.EmbNorm.W, N, H, cfg.NormEps, &s.embLN)
 
 	s.layers = make([]layerState, cfg.Layers)
 	for l := range m.Layers {
 		ls := &s.layers[l]
-		m.layerForward(l, b, x, ls)
+		m.layerForward(l, s, x, ls)
 		x = ls.out
 	}
 
-	s.Hidden = make([]float32, N*H)
+	s.Hidden = s.buf(N * H)
+	s.lnBufs(&s.final, N, H)
 	layerNorm(s.Hidden, x, m.FinalNorm.W, N, H, cfg.NormEps, &s.final)
 	return s, nil
 }
 
-func (m *Model) layerForward(l int, b Batch, x []float32, ls *layerState) {
+func (m *Model) layerForward(l int, s *State, x []float32, ls *layerState) {
+	b := s.Batch
 	cfg := m.Cfg
 	L := m.Layers[l]
 	H, I := cfg.Hidden, cfg.Intermediate
@@ -108,34 +143,39 @@ func (m *Model) layerForward(l int, b Batch, x []float32, ls *layerState) {
 	if L.AttnNorm == nil {
 		ls.attnIn = x
 	} else {
-		ls.attnIn = make([]float32, N*H)
+		ls.attnIn = s.buf(N * H)
+		s.lnBufs(&ls.attnLN, N, H)
 		layerNorm(ls.attnIn, x, L.AttnNorm.W, N, H, cfg.NormEps, &ls.attnLN)
 	}
 
-	qkv := make([]float32, N*3*H)
+	qkv := m.scratch.get(N * 3 * H)
 	linalg.MatMul(qkv, ls.attnIn, L.Wqkv.W, N, H, 3*H, false, true, false)
-	m.attentionForward(l, b, qkv, ls)
+	m.attentionForward(l, s, qkv, ls)
+	m.scratch.put(qkv)
 
-	attnOut := make([]float32, N*H)
-	linalg.MatMul(attnOut, ls.ctx, L.Wo.W, N, H, H, false, true, false)
-	ls.h1 = make([]float32, N*H)
-	for i := range ls.h1 {
-		ls.h1[i] = x[i] + attnOut[i]
-	}
+	// h1 = x + Wo(ctx)
+	ls.h1 = s.buf(N * H)
+	linalg.MatMul(ls.h1, ls.ctx, L.Wo.W, N, H, H, false, true, false)
+	addRows(ls.h1, x, N, H)
 
-	ls.mlpIn = make([]float32, N*H)
+	ls.mlpIn = s.buf(N * H)
+	s.lnBufs(&ls.mlpLN, N, H)
 	layerNorm(ls.mlpIn, ls.h1, L.MLPNorm.W, N, H, cfg.NormEps, &ls.mlpLN)
-	ls.z = make([]float32, N*2*I)
+	ls.z = s.buf(N * 2 * I)
 	linalg.MatMul(ls.z, ls.mlpIn, L.Wi.W, N, H, 2*I, false, true, false)
-	ls.g = make([]float32, N*I)
+	ls.g = s.buf(N * I)
 	gluForward(ls.g, ls.z, N, I)
-	mlpOut := make([]float32, N*H)
-	linalg.MatMul(mlpOut, ls.g, L.WoMLP.W, N, I, H, false, true, false)
+	// out = h1 + WoMLP(g)
+	ls.out = s.buf(N * H)
+	linalg.MatMul(ls.out, ls.g, L.WoMLP.W, N, I, H, false, true, false)
+	addRows(ls.out, ls.h1, N, H)
+}
 
-	ls.out = make([]float32, N*H)
-	for i := range ls.out {
-		ls.out[i] = ls.h1[i] + mlpOut[i]
-	}
+// addRows adds x to o, both [n, h].
+func addRows(o, x []float32, n, h int) {
+	linalg.Parallel(n, 4*rowGrain, func(lo, hi int) {
+		linalg.AddTo(o[lo*h:hi*h], x[lo*h:hi*h])
+	})
 }
 
 // theta returns the RoPE base of layer l.
@@ -148,16 +188,17 @@ func (m *Model) theta(l int) float64 {
 
 // attentionForward splits qkv by head, applies RoPE, then computes the
 // attention of each (sequence, head) over its actual length.
-func (m *Model) attentionForward(l int, b Batch, qkv []float32, ls *layerState) {
+func (m *Model) attentionForward(l int, s *State, qkv []float32, ls *layerState) {
+	b := s.Batch
 	cfg := m.Cfg
 	H, nh, D := cfg.Hidden, cfg.Heads, cfg.HeadDim()
 	B, T := b.B(), b.T
 	half := D / 2
 	rope := m.ropeFor(m.theta(l), T)
 
-	ls.q = make([]float32, B*nh*T*D)
-	ls.k = make([]float32, B*nh*T*D)
-	ls.v = make([]float32, B*nh*T*D)
+	ls.q = s.buf(B * nh * T * D)
+	ls.k = s.buf(B * nh * T * D)
+	ls.v = s.buf(B * nh * T * D)
 	linalg.Parallel(B*T, rowGrain, func(lo, hi int) {
 		for r := lo; r < hi; r++ {
 			bi, t := r/T, r%T
@@ -177,8 +218,13 @@ func (m *Model) attentionForward(l int, b Batch, qkv []float32, ls *layerState) 
 		}
 	})
 
-	ls.p = make([]float32, B*nh*T*T)
-	ls.ctx = make([]float32, B*T*H)
+	// Only the n×n probabilities of each (sequence, head) are written and
+	// read back. The context of the padding rows is zero.
+	ls.p = s.buf(B * nh * T * T)
+	ls.ctx = s.buf(B * T * H)
+	for bi, n := range b.Lens {
+		clear(ls.ctx[(bi*T+n)*H : (bi+1)*T*H])
+	}
 	scale := float32(1 / math.Sqrt(float64(D)))
 	window := -1
 	if !cfg.IsGlobal(l) {

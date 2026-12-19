@@ -164,6 +164,75 @@ func GeluMul(o, a, b []float32) {
 	}
 }
 
+// GeluMulBackward is the backward pass of GeluMul: for a gradient d of
+// o = gelu(a)·b, it writes da[i] = d[i]·b[i]·gelu'(a[i]) and
+// db[i] = d[i]·gelu(a[i]). The derivative Φ(a) + a·φ(a) uses the same
+// float32 erf as GeluMul and Cephes' expf.
+//
+//go:noinline
+func GeluMulBackward(da, db, d, a, b []float32) {
+	half := simd.BroadcastFloat32s(0.5)
+	one := simd.BroadcastFloat32s(1)
+	rs2 := simd.BroadcastFloat32s(0.7071067811865476)
+	lo, hi := simd.BroadcastFloat32s(-4), simd.BroadcastFloat32s(4)
+	a13, a11 := simd.BroadcastFloat32s(-2.72614225801306e-10), simd.BroadcastFloat32s(2.77068142495902e-08)
+	a9, a7 := simd.BroadcastFloat32s(-2.10102402082508e-06), simd.BroadcastFloat32s(-5.69250639462346e-05)
+	a5, a3 := simd.BroadcastFloat32s(-7.34990630326855e-04), simd.BroadcastFloat32s(-2.95459980854025e-03)
+	a1 := simd.BroadcastFloat32s(-1.60960333262415e-02)
+	b8, b6 := simd.BroadcastFloat32s(-1.45660718464996e-05), simd.BroadcastFloat32s(-2.13374055278905e-04)
+	b4, b2 := simd.BroadcastFloat32s(-1.68282697438203e-03), simd.BroadcastFloat32s(-7.37332916720468e-03)
+	b0 := simd.BroadcastFloat32s(-1.42647390514189e-02)
+	floor := simd.BroadcastFloat32s(-87.3)
+	log2e := simd.BroadcastFloat32s(1.44269504088896341)
+	magic := simd.BroadcastFloat32s(12582912)
+	ln2hi, ln2lo := simd.BroadcastFloat32s(0.693359375), simd.BroadcastFloat32s(-2.12194440e-4)
+	c5, c4 := simd.BroadcastFloat32s(1.9875691500e-4), simd.BroadcastFloat32s(1.3981999507e-3)
+	c3, c2 := simd.BroadcastFloat32s(8.3334519073e-3), simd.BroadcastFloat32s(4.1665795894e-2)
+	c1, c0 := simd.BroadcastFloat32s(1.6666665459e-1), simd.BroadcastFloat32s(5.0000001201e-1)
+	nhalf := simd.BroadcastFloat32s(-0.5)
+	rs2pi := simd.BroadcastFloat32s(0.3989422804014327)
+	bias := simd.BroadcastInt32s(127)
+	V := one.Len()
+	i := 0
+	for ; i+V <= len(d); i += V {
+		x := simd.LoadFloat32s(a[i:])
+		t := x.Mul(rs2).Max(lo).Min(hi)
+		t2 := t.Mul(t)
+		p := t2.MulAdd(a13, a11)
+		p = t2.MulAdd(p, a9)
+		p = t2.MulAdd(p, a7)
+		p = t2.MulAdd(p, a5)
+		p = t2.MulAdd(p, a3)
+		p = t2.MulAdd(p, a1)
+		p = p.Mul(t)
+		q := t2.MulAdd(b8, b6)
+		q = t2.MulAdd(q, b4)
+		q = t2.MulAdd(q, b2)
+		q = t2.MulAdd(q, b0)
+		cdf := half.Mul(one.Add(p.Div(q)))
+		// exp(-x²/2), as in ExpShift
+		v := x.Mul(x).Mul(nhalf).Max(floor)
+		n := v.MulAdd(log2e, magic).Sub(magic)
+		r := n.MulAdd(ln2hi.Neg(), v)
+		r = n.MulAdd(ln2lo.Neg(), r)
+		e := r.MulAdd(c5, c4)
+		e = r.MulAdd(e, c3)
+		e = r.MulAdd(e, c2)
+		e = r.MulAdd(e, c1)
+		e = r.MulAdd(e, c0)
+		e = e.Mul(r).MulAdd(r, r).Add(one)
+		e = e.Mul(n.ConvertToInt32().Add(bias).ShiftAllLeft(23).ToBits().BitsToFloat32())
+		grad := x.Mul(e.Mul(rs2pi)).Add(cdf)
+		dv := simd.LoadFloat32s(d[i:])
+		dv.Mul(simd.LoadFloat32s(b[i:])).Mul(grad).Store(da[i:])
+		dv.Mul(x.Mul(cdf)).Store(db[i:])
+	}
+	ZeroUpper() // scalar float code follows (see ZeroUpper)
+	for ; i < len(d); i++ {
+		da[i], db[i] = geluBackwardScalar(d[i], a[i], b[i])
+	}
+}
+
 // GeluTanh writes o[i] = gelu(a[i]) with the tanh approximation, computed
 // as a[i] * sigmoid(2u), u = sqrt(2/pi) * (a[i] + 0.044715 a[i]^3).
 //

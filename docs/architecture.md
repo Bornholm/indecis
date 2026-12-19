@@ -29,7 +29,9 @@ The embedding table holds 93% of the parameters. Its gradient is sparse (only th
 
 Reductions (sums of gradients) run over fixed-size slices, then in order: a training run gives the same model bit for bit, whatever the number of cores.
 
-Throughput on a laptop (Core Ultra 7 265U, all cores): about 2,200 tokens per second, or half an hour for 20,000 examples over two epochs.
+The matrix products are nine tenths of a step. A product packs its second operand once, on all cores, then hands out regions of the result: a task owns its rows and columns and walks the depth blocks itself, so the goroutines start once per product and each element sums its blocks in the same order, whoever computes it. The full tiles are written straight into the result, and read a first operand that is not transposed where it is. The GELU and its derivative are the float32 ones of inference (rational `erf`, error below 2e-7), and the softmax uses the same vector exponential. The activations of a step, hundreds of megabytes on long sequences, come from buffers kept from one step to the next (`State.Release`).
+
+Throughput on a laptop (Core Ultra 7 265U, all cores, batches of 16 texts of up to 512 tokens): about 5,600 tokens per second with bekko a8m and 1,700 with bekko a25m.
 
 ## Parity with the reference implementation
 

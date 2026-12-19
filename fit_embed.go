@@ -260,6 +260,10 @@ func (m *Model) choiceStep(b ChoiceBatch, scale float64, symmetric bool, tc *emb
 	}
 	tb, ts, a, an := encode(0, b.Texts)
 	cb, cs, c, cn := encode(1, ctxs)
+	// Nothing below keeps the hidden states of the two passes: their
+	// buffers go back to the model on every way out.
+	defer ts.Release()
+	defer cs.Release()
 	if teacherErr != nil {
 		return 0, 0, teacherErr
 	}

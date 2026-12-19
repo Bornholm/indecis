@@ -86,6 +86,61 @@ func check(t *testing.T, got []float32, want []float64, init []float32, k int) {
 	}
 }
 
+// The result does not depend on the number of workers, bit for bit: a
+// task owns its region of C and sums the k blocks in order. The shapes are
+// those of a training step: forward (many rows), weight gradient (k is
+// the number of tokens, dozens of k blocks, transposed A), few rows with a
+// wide and a narrow C, sizes that leave partial panels.
+func TestMatMul_SameWithAnyWorkers(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	defer SetMaxWorkers(0)
+	shapes := []struct {
+		m, k, n int
+		tA, tB  bool
+	}{
+		{700, 96, 608, false, true},
+		{608, 1300, 96, true, false},
+		{100, 70, 1040, false, true},
+		{100, 600, 96, false, false},
+		{331, 517, 203, true, true},
+		{45, 300, 1000, false, false},
+	}
+	for _, sh := range shapes {
+		a, b := randSlice(r, sh.m*sh.k), randSlice(r, sh.k*sh.n)
+		init := randSlice(r, sh.m*sh.n)
+		for _, acc := range []bool{false, true} {
+			var want []float32
+			for _, w := range []int{1, 2, 3, 5, 14} {
+				SetMaxWorkers(w)
+				c := append([]float32(nil), init...)
+				// run directly: MatMul would also bound the workers by
+				// GOMAXPROCS.
+				g := &gemm{c: c, a: a, b: b, m: sh.m, k: sh.k, n: sh.n, transA: sh.tA, transB: sh.tB, accumulate: acc, nr: nr()}
+				g.run(w)
+				if want == nil {
+					want = c
+					ref := naive(a, b, sh.m, sh.k, sh.n, sh.tA, sh.tB)
+					for i := range c {
+						x := ref[i]
+						if acc {
+							x += float64(init[i])
+						}
+						if math.Abs(float64(c[i])-x) > 1e-3 {
+							t.Fatalf("%+v acc=%v [%d]: %v, want %v", sh, acc, i, c[i], x)
+						}
+					}
+					continue
+				}
+				for i := range c {
+					if math.Float32bits(c[i]) != math.Float32bits(want[i]) {
+						t.Fatalf("%+v acc=%v, %d workers: [%d] %v, with one %v", sh, acc, w, i, c[i], want[i])
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestMatMul_ZeroK(t *testing.T) {
 	c := []float32{1, 2, 3, 4}
 	MatMul(c, nil, nil, 2, 0, 2, false, false, false)
