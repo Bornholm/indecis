@@ -62,6 +62,10 @@ func TestMicroKernelDirectMatchesTile(t *testing.T) {
 		}
 		return
 	}
+	// The direct kernels are written for 16 columns.
+	if nr != 16 {
+		t.Fatalf("a kernel writes into C with panels of %d columns", nr)
+	}
 	const ldc, lda = 37, 301
 	for _, kb := range []int{1, 2, 3, 7, 8, 9, 63, 255, 256} {
 		ap := randSlice(r, kb*mr+1)[1:]
@@ -76,19 +80,20 @@ func TestMicroKernelDirectMatchesTile(t *testing.T) {
 		tile := make([]float32, mr*nr)
 		microKernel(kb, ap, bp, tile, nr)
 		for _, acc := range []bool{false, true} {
-			base := randSlice(r, mr*ldc)
+			// Two more rows than the tile: a kernel must not reach them.
+			base := randSlice(r, (mr+2)*ldc)
 			for name, run := range map[string]func(c []float32) bool{
 				"packed":   func(c []float32) bool { return microKernelC(kb, ap, bp, c, ldc, acc) },
 				"in place": func(c []float32) bool { return microKernelCL(kb, a, lda, bp, c, ldc, acc) },
 			} {
 				c := append([]float32(nil), base...)
-				if !run(c) {
+				if !run(c[:mr*ldc]) {
 					t.Fatalf("kb=%d %s: kernel refused", kb, name)
 				}
-				for i := 0; i < mr; i++ {
+				for i := 0; i < mr+2; i++ {
 					for j := 0; j < ldc; j++ {
 						want := base[i*ldc+j]
-						if j < nr {
+						if i < mr && j < nr {
 							want = tile[i*nr+j]
 							if acc {
 								want += base[i*ldc+j]
