@@ -73,7 +73,8 @@ func microKernelAVX2C(kb int, ap, bp, c *float32, ldc int, accumulate int)
 
 // microKernelC computes a full mr×nr tile straight into C, whose rows are
 // ldc elements apart, added to what is there if accumulate. It reports
-// false, having done nothing, without a kernel that can.
+// false, having done nothing, without a kernel that can. The kernel is
+// the AVX2 one, 16 columns wide: nr() is 16 whenever avx2 is set.
 func microKernelC(kb int, ap, bp, c []float32, ldc int, accumulate bool) bool {
 	if !avx2 || kb == 0 {
 		return false

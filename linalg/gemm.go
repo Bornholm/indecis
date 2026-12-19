@@ -169,13 +169,15 @@ func (g *gemm) fanOut(workers int, fn func(*gemm)) {
 		fn(g)
 		return
 	}
+	// If fn panics here, the panic waits for the other goroutines: the
+	// buffers of the product are not given back while they read them.
 	var wg sync.WaitGroup
+	defer wg.Wait()
 	wg.Add(workers - 1)
 	for w := 1; w < workers; w++ {
 		go g.worker(&wg, fn)
 	}
 	fn(g)
-	wg.Wait()
 }
 
 func (g *gemm) worker(wg *sync.WaitGroup, fn func(*gemm)) {

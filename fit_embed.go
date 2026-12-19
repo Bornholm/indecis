@@ -260,6 +260,10 @@ func (m *Model) choiceStep(b ChoiceBatch, scale float64, symmetric bool, tc *emb
 	}
 	tb, ts, a, an := encode(0, b.Texts)
 	cb, cs, c, cn := encode(1, ctxs)
+	// Nothing below keeps the hidden states of the two passes: their
+	// buffers go back to the model on every way out.
+	defer ts.Release()
+	defer cs.Release()
 	if teacherErr != nil {
 		return 0, 0, teacherErr
 	}
@@ -415,8 +419,6 @@ func (m *Model) choiceStep(b ChoiceBatch, scale float64, symmetric bool, tc *emb
 	}
 	m.enc.Backward(ts, m.enc.PoolBackward(unnorm(da, a, an, nt), tb), grads)
 	m.enc.Backward(cs, m.enc.PoolBackward(unnorm(dc, c, cn, nc), cb), grads)
-	ts.Release()
-	cs.Release()
 	tokens := 0
 	for _, n := range tb.Lens {
 		tokens += n

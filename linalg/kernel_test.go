@@ -47,10 +47,21 @@ func TestMicroKernelMatchesReference(t *testing.T) {
 // nothing else in C.
 func TestMicroKernelDirectMatchesTile(t *testing.T) {
 	nr := nr()
-	if !microKernelC(1, make([]float32, mr), make([]float32, nr), make([]float32, mr*nr), nr, false) {
-		t.Skip("no kernel writing into C on this machine")
-	}
 	r := rand.New(rand.NewSource(5))
+	if c := randSlice(r, mr*nr); !microKernelC(1, make([]float32, mr), make([]float32, nr), c, nr, false) {
+		// No such kernel here: both must refuse, and leave C alone.
+		want := append([]float32(nil), c...)
+		if microKernelC(3, randSlice(r, 3*mr), randSlice(r, 3*nr), c, nr, true) ||
+			microKernelCL(3, randSlice(r, mr*3), 3, randSlice(r, 3*nr), c, nr, false) {
+			t.Fatal("a kernel writes into C though the first call refused")
+		}
+		for i := range c {
+			if math.Float32bits(c[i]) != math.Float32bits(want[i]) {
+				t.Fatalf("a kernel that refuses changed C[%d]", i)
+			}
+		}
+		return
+	}
 	const ldc, lda = 37, 301
 	for _, kb := range []int{1, 2, 3, 7, 8, 9, 63, 255, 256} {
 		ap := randSlice(r, kb*mr+1)[1:]
@@ -82,8 +93,6 @@ func TestMicroKernelDirectMatchesTile(t *testing.T) {
 							if acc {
 								want += base[i*ldc+j]
 							}
-						} else if i == mr-1 {
-							continue // beyond the tile's last row
 						}
 						if got := c[i*ldc+j]; math.Float32bits(got) != math.Float32bits(want) {
 							t.Fatalf("kb=%d %s acc=%v [%d][%d]: %v, want %v", kb, name, acc, i, j, got, want)
