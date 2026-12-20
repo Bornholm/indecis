@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/bornholm/indecis"
 	"github.com/bornholm/indecis/decision"
@@ -60,7 +61,8 @@ func main() {
 	batching := flag.Bool("batching", false, "group the computation of simultaneous requests (a few % gain on short requests, more memory; also raise -max-concurrent)")
 	maxLen := flag.Int("max-len", 0, "tokens read at most per text (0: the model's value, 256 generally); quadratic cost beyond 1024")
 	memLimit := flag.Int("memory-limit", 0, "soft heap memory limit, in MiB (0: none); the garbage collector works harder as it approaches")
-	headroom := flag.Int("memory-headroom", 64, "garbage allowed above the loaded models before collecting, in MiB (0: Go's default, as much as the live heap)")
+	headroom := flag.Int("memory-headroom", 64, "garbage allowed above the live memory (models, requests in flight) before collecting, in MiB (0: Go's default, as much as the live heap)")
+	idleFree := flag.Duration("memory-idle", 10*time.Second, "quiet time after which the memory left by the requests is returned to the system (0: left to Go)")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if len(models) == 0 {
@@ -147,22 +149,24 @@ func main() {
 		s.MaxRequestSize = 24 << 20
 	}
 	// By default Go lets the heap grow to twice its live part before
-	// collecting: here the live part is mostly model weights, so hundreds
-	// of MB of garbage would pile up between collections. The collection
-	// threshold is set to about headroom above the loaded models; it stays
-	// proportional, so a model part loaded later (SigLIP's text tower)
-	// cannot make the collector run without end. The weights hold no
-	// pointers: the extra collections cost little.
+	// collecting. The live part is model weights, or under load the
+	// buffers of the requests: hundreds of MB either way, so as much
+	// garbage would pile up between collections. The collection threshold
+	// follows the live heap, about headroom above it (see tuneGC). The
+	// weights hold no pointers: the extra collections cost little.
 	if *headroom > 0 {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
-		pct := max(10, int((int64(*headroom)<<20)*100/max(int64(ms.HeapAlloc), 1)))
-		if pct < 100 {
-			debug.SetGCPercent(pct)
-			log.Info("garbage collection", "GOGC", pct, "live MiB", ms.HeapAlloc>>20)
-		}
+		pct := gcPercent(uint64(*headroom)<<20, ms.HeapAlloc)
+		debug.SetGCPercent(pct)
+		tuneGC(uint64(*headroom) << 20)
+		log.Info("garbage collection", "GOGC", pct, "live MiB", ms.HeapAlloc>>20, "headroom MiB", *headroom)
 	}
-	server := &http.Server{Addr: *addr, Handler: s.Handler()}
+	var handler http.Handler = s.Handler()
+	if *idleFree > 0 {
+		handler = releaseWhenIdle(handler, *idleFree)
+	}
+	server := &http.Server{Addr: *addr, Handler: handler}
 	scheme := "http"
 	if *tlsCert != "" {
 		cert, err := newCertificate(*tlsCert, *tlsKey, log)

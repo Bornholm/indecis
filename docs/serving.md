@@ -60,7 +60,8 @@ The image listens on `:8080`; a later `-addr` replaces it.
 | `-max-len` | the model's | tokens read per text |
 | `-max-concurrent` | number of cores | decisions in progress; the others wait |
 | `-memory-limit` | none | soft memory limit, in MiB |
-| `-memory-headroom` | 64 | garbage allowed above the loaded models before a collection, in MiB; 0 keeps Go's default, where the heap may double |
+| `-memory-headroom` | 64 | garbage allowed above the live memory (models, requests in progress) before a collection, in MiB; 0 keeps Go's default, where the heap may double |
+| `-memory-idle` | 10s | quiet time after which the memory left by the requests is returned to the system; 0 leaves it to Go |
 | `-embed-cache` | 4,096 | option embeddings kept in memory, text and image models |
 | `-max-pixels` | 16,777,216 | image models: largest image accepted, in pixels (a quarter for a progressive JPEG) |
 | `-max-body` | 4 MiB, 24 with an image model | largest request body, in MiB |
@@ -68,7 +69,9 @@ The image listens on `:8080`; a later `-addr` replaces it.
 
 A complete example, from training to curl: [indecis-email-triage](../../indecis-email-triage).
 
-`-memory-headroom` changes how often memory is reclaimed. By default Go collects garbage when the heap has doubled since the last collection; with models of hundreds of MB, that lets as much garbage pile up. indecis-serve collects when about 64 MB of garbage lie above the loaded models: less memory, more frequent collections, which cost little because model weights hold no pointers. `-memory-headroom 0` restores Go's default.
+`-memory-headroom` changes how often memory is reclaimed. By default Go collects garbage when the heap has doubled since the last collection; with hundreds of MB of model weights, or of request buffers under load, that lets as much garbage pile up. indecis-serve collects when about 64 MB of garbage lie above the live memory, and sets that threshold again after each collection: it holds for a compact model, whose memory-mapped weights are not in the heap, as for a raw one. Collections are more frequent, and cost little because weights and buffers hold no pointers. `-memory-headroom 0` restores Go's default.
+
+`-memory-idle` returns memory to the system once no request has run for that long. Without it, a server that embedded a corpus keeps its peak as resident memory: Go only collects when something allocates, and gives freed memory back slowly.
 
 A SigLIP model is served as an image model: the state is the image. See [images.md](images.md).
 

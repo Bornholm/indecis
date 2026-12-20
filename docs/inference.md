@@ -90,6 +90,8 @@ Quality stays flat up to 1,024 tokens, then rises by about 10 points up to the m
 
 Each request holds its own buffers, about 10 MB for 256 tokens. Memory therefore levels off according to the number of simultaneous requests, which `indecis-serve -max-concurrent` and `-memory-limit` bound. With two models served and 16 parallel clients: 394 MB at most with the default settings, 246 MB with `-max-concurrent 8 -memory-limit 256`, for 12% less throughput.
 
+The server keeps the garbage about 64 MB above the live memory and returns what the requests leave once it has been idle for 10 seconds (`-memory-headroom`, `-memory-idle`, see [serving.md](serving.md)). With the compact bekko a25m embedding model, 8 requests of 64 passages of 512 tokens on 14 cores: 31 MB at rest, a peak of about 375 MB, and 36 MB again 15 seconds later. Without these two settings the same load peaked at 800 to 950 MB and stayed there.
+
 Grouping simultaneous requests into batches (`WithBatching`, `indecis-serve -batching`) brings little on CPU: 3 to 8% more throughput on one-sentence requests, nothing on 256-token requests, and more memory. It is off by default.
 
 `go run ./tools/infbench -model … -int8 -threads 0 -clients n` measures the throughput of n simultaneous clients, each sending one length of text, then all lengths in turn (15 to 256 tokens). On this mixed load, with 4 clients, throughput rises by 19% (604 to 719 requests/s) the latency of 89-token texts halves and that of 34-token texts drops by 29%, while 256-token texts take 15% longer (10.9 ms instead of 9.5): they no longer take every core. With 8 and 16 clients, throughput does not change; 89-token texts wait 22% less with 8 clients, 256-token texts 8 to 14% more.
