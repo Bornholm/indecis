@@ -154,12 +154,16 @@ func main() {
 	// garbage would pile up between collections. The collection threshold
 	// follows the live heap, about headroom above it (see tuneGC). The
 	// weights hold no pointers: the extra collections cost little.
-	if *headroom > 0 {
+	// A GOGC the operator set lower stays the ceiling; with GOGC=off the
+	// collector is theirs to run, through -memory-limit.
+	ceiling := debug.SetGCPercent(-1)
+	debug.SetGCPercent(ceiling)
+	if *headroom > 0 && ceiling > 0 {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
-		pct := gcPercent(uint64(*headroom)<<20, ms.HeapAlloc)
+		pct := gcPercent(uint64(*headroom)<<20, ms.HeapAlloc, ceiling)
 		debug.SetGCPercent(pct)
-		tuneGC(uint64(*headroom) << 20)
+		tuneGC(uint64(*headroom)<<20, ceiling)
 		log.Info("garbage collection", "GOGC", pct, "live MiB", ms.HeapAlloc>>20, "headroom MiB", *headroom)
 	}
 	var handler http.Handler = s.Handler()

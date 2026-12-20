@@ -69,7 +69,7 @@ The image listens on `:8080`; a later `-addr` replaces it.
 
 A complete example, from training to curl: [indecis-email-triage](../../indecis-email-triage).
 
-`-memory-headroom` changes how often memory is reclaimed. By default Go collects garbage when the heap has doubled since the last collection; with hundreds of MB of model weights, or of request buffers under load, that lets as much garbage pile up. indecis-serve collects when about 64 MB of garbage lie above the live memory, and sets that threshold again after each collection: it holds for a compact model, whose memory-mapped weights are not in the heap, as for a raw one. Collections are more frequent, and cost little because weights and buffers hold no pointers. `-memory-headroom 0` restores Go's default.
+`-memory-headroom` changes how often memory is reclaimed. By default Go collects garbage when the heap has doubled since the last collection; with hundreds of MB of model weights, or of request buffers under load, that lets as much garbage pile up. indecis-serve collects when about 64 MB of garbage lie above the live memory, and sets that threshold again after each collection: it holds for a compact model, whose memory-mapped weights are not in the heap, as for a raw one. Collections are more frequent, and cost little because weights and buffers hold no pointers. A `GOGC` set in the environment below what the headroom gives is kept, and `GOGC=off` leaves the collector alone. `-memory-headroom 0` restores Go's default.
 
 `-memory-idle` returns memory to the system once no request has run for that long. Without it, a server that embedded a corpus keeps its peak as resident memory: Go only collects when something allocates, and gives freed memory back slowly.
 

@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"runtime/debug"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,17 +13,21 @@ func TestGCPercent(t *testing.T) {
 	const mib = 1 << 20
 	for _, c := range []struct {
 		headroom, live uint64
-		want           int
+		ceiling, want  int
 	}{
-		{64 * mib, 0, 100},         // nothing live yet
-		{64 * mib, 8 * mib, 100},   // compact model at rest: Go's default
-		{64 * mib, 64 * mib, 100},  // as much garbage as live
-		{64 * mib, 256 * mib, 25},  // requests in flight
-		{64 * mib, 512 * mib, 12},  // a model in the heap
-		{64 * mib, 4096 * mib, 10}, // never below 10
+		{64 * mib, 0, 100, 100},         // nothing live yet
+		{64 * mib, 8 * mib, 100, 100},   // compact model at rest: Go's default
+		{64 * mib, 64 * mib, 100, 100},  // as much garbage as live
+		{64 * mib, 256 * mib, 100, 25},  // requests in flight
+		{64 * mib, 512 * mib, 100, 12},  // a model in the heap
+		{64 * mib, 4096 * mib, 100, 10}, // never below 10
+		{64 * mib, 8 * mib, 20, 20},     // GOGC=20 set by the operator: kept
+		{64 * mib, 512 * mib, 20, 12},   // and still tightened under it
+		{64 * mib, 4096 * mib, 5, 5},    // a ceiling under the floor wins
+		{64 * mib, 8 * mib, 200, 100},   // a higher GOGC does not loosen it
 	} {
-		if got := gcPercent(c.headroom, c.live); got != c.want {
-			t.Errorf("gcPercent(%d MiB, %d MiB) = %d, want %d", c.headroom/mib, c.live/mib, got, c.want)
+		if got := gcPercent(c.headroom, c.live, c.ceiling); got != c.want {
+			t.Errorf("gcPercent(%d MiB, %d MiB, %d) = %d, want %d", c.headroom/mib, c.live/mib, c.ceiling, got, c.want)
 		}
 	}
 }
@@ -33,7 +36,7 @@ func TestGCPercent(t *testing.T) {
 // alive, back to Go's default once it is gone.
 func TestTuneGCFollowsLiveHeap(t *testing.T) {
 	defer debug.SetGCPercent(debug.SetGCPercent(100))
-	tuneGC(32 << 20)
+	defer tuneGC(32<<20, 100)() // stopped first: it would set GOGC again
 	// The finalizer of a collection sets the threshold: collect until it
 	// is within the bounds, for a slow machine.
 	settles := func(lo, hi int) (pct int) {
@@ -66,45 +69,52 @@ func TestTuneGCFollowsLiveHeap(t *testing.T) {
 // The memory is released once, after the quiet time that follows the last
 // request, and not while a request is in flight.
 func TestReleaseWhenIdle(t *testing.T) {
-	var released atomic.Int64
-	hold := make(chan struct{})
+	const quiet = 200 * time.Millisecond
+	released := make(chan struct{}, 8)
+	entered, hold := make(chan struct{}), make(chan struct{})
 	h := releaseWhenIdle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/slow" {
+			close(entered)
 			<-hold
 		}
-	}), 30*time.Millisecond)
-	h.release = func() { released.Add(1) }
+	}), quiet)
+	h.release = func() { released <- struct{}{} }
 	get := func(path string) { h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil)) }
-
-	if time.Sleep(60 * time.Millisecond); released.Load() != 0 {
-		t.Fatal("released before any request")
+	// none reports a release that came within d; one waits for a release.
+	none := func(d time.Duration, when string) {
+		t.Helper()
+		select {
+		case <-released:
+			t.Fatalf("released %s", when)
+		case <-time.After(d):
+		}
 	}
+	one := func(when string) {
+		t.Helper()
+		select {
+		case <-released:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no release %s", when)
+		}
+	}
+
+	none(2*quiet, "before any request")
 	// Requests closer than the quiet time: one release, after the last.
 	for range 3 {
 		get("/")
-		time.Sleep(5 * time.Millisecond)
+		none(quiet/10, "between close requests")
 	}
-	if released.Load() != 0 {
-		t.Fatal("released between close requests")
-	}
-	time.Sleep(100 * time.Millisecond)
-	if n := released.Load(); n != 1 {
-		t.Fatalf("%d releases after a burst, want 1", n)
-	}
+	one("after a burst")
+	none(2*quiet, "a second time after a burst")
 	// A request in flight holds the release, even past the quiet time
 	// that followed another one.
 	done := make(chan struct{})
 	go func() { get("/slow"); close(done) }()
-	time.Sleep(10 * time.Millisecond)
+	<-entered
 	get("/")
-	time.Sleep(100 * time.Millisecond)
-	if n := released.Load(); n != 1 {
-		t.Fatalf("%d releases with a request in flight, want 1", n)
-	}
+	none(3*quiet, "with a request in flight")
 	close(hold)
 	<-done
-	time.Sleep(100 * time.Millisecond)
-	if n := released.Load(); n != 2 {
-		t.Fatalf("%d releases once the slow request ended, want 2", n)
-	}
+	one("once the slow request ended")
+	none(2*quiet, "a second time once the slow request ended")
 }
