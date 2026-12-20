@@ -144,3 +144,5 @@ bin/indecis compact -model granite-embedding-311m-multilingual-r2 -out granite-c
 ```
 
 Measured with `indecis-serve`: the compact granite-311m holds 117 MB once loaded (RssAnon), and peaked at 853 MB while embedding requests of 64 passages of up to 512 tokens. The int8 table changed squad-fr's nDCG@10 by 0.0004 (0.7594 → 0.7590).
+
+The same holds for bekko a25m, which a server should load compact rather than raw: 29 MB at rest against 513 MB, and the same nDCG@10 on the four sets (scifact 0.7148 → 0.7207, scifact-fr 0.5913 → 0.5909, nfcorpus 0.3465 → 0.3463, squad-fr 0.7986 → 0.7970). While embedding nfcorpus in requests of 64 passages it peaks at about 480 MB, on 4 cores as on 14, and returns that memory once idle.
