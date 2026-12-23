@@ -134,7 +134,7 @@ func (c Config) validate() error {
 		return fmt.Errorf("modernbert: pooling %q not supported", c.Pooling)
 	case !(c.GlobalTheta > 0 && c.LocalTheta > 0):
 		// Without them the model would run and give meaningless vectors.
-		return fmt.Errorf("modernbert: RoPE bases missing or invalid (global %v, local %v)", c.GlobalTheta, c.LocalTheta)
+		return fmt.Errorf("modernbert: RoPE bases missing or invalid (global %v, local %v); a model saved by indecis v0.16.0 or earlier with this defect must be rebuilt from its backbone", c.GlobalTheta, c.LocalTheta)
 	}
 	return nil
 }

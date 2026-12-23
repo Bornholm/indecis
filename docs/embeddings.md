@@ -12,7 +12,7 @@ Any sentence-transformers directory with a ModernBERT encoder, mean or CLS pooli
 | [bekko-embedding-v1-a25m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m) | ~25M | 384 | MIT | 13 layers |
 | [granite-embedding-311m-multilingual-r2](https://huggingface.co/ibm-granite/granite-embedding-311m-multilingual-r2) | 110M | 768 (Matryoshka down to 128) | Apache 2.0 | 22 layers, CLS pooling, 32k positions |
 
-The pooling comes from `1_Pooling/config.json`, the query and document prompts from `config_sentence_transformers.json` (none of these three models uses prompts). Models built differently (Qwen3-Embedding, byte-level tokenizers, SiLU activations) are refused at load time. Configurations written by transformers 4 and 5 are both read; one without RoPE bases is refused.
+The pooling comes from `1_Pooling/config.json`, the query and document prompts from `config_sentence_transformers.json` (none of these three models uses prompts). Models built differently (Qwen3-Embedding, byte-level tokenizers, SiLU activations) are refused at load time. Configurations written by transformers 4 and 5 are both read; one without RoPE bases is refused. indecis v0.16.0 and earlier read the transformers 5 bases as 0: a model they saved from such a backbone is refused too, and must be rebuilt from the backbone.
 
 ## Quality
 

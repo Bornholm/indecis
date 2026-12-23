@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bornholm/indecis/safetensors"
 )
 
 const configDims = `"hidden_size": 8, "num_hidden_layers": 4, "num_attention_heads": 2, "intermediate_size": 6,
@@ -85,5 +88,75 @@ func TestReadPooling(t *testing.T) {
 		if (err != nil) != (c.want == "") || cfg.Pooling != c.want {
 			t.Errorf("%s: pooling %q, error %v, expected %q", c.json, cfg.Pooling, err, c.want)
 		}
+	}
+}
+
+// A directory as transformers 5 and sentence-transformers 5 write it goes
+// through Load, and gives the vectors of the model it was written from.
+func TestLoadTransformers5(t *testing.T) {
+	ref := tinyModel(t, 1)
+	tensors := map[string]safetensors.Tensor{}
+	for _, p := range ref.Params() {
+		tensors[p.Name] = safetensors.Tensor{Shape: p.Shape, Data: p.W}
+	}
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "model.safetensors"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := safetensors.Write(f, tensors, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "1_Pooling"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"config.json": "{" + configDims + `, "norm_eps": 1e-5,
+			"layer_types": ["full_attention", "sliding_attention", "sliding_attention", "full_attention"],
+			"rope_parameters": {"full_attention": {"rope_theta": 10000, "rope_type": "default"}, "sliding_attention": {"rope_theta": 500, "rope_type": "default"}}}`,
+		"1_Pooling/config.json": `{"embedding_dimension": 8, "pooling_mode": "cls", "include_prompt": true}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ref.Cfg
+	want.Pooling = "cls"
+	if m.Cfg != want {
+		t.Fatalf("config %+v, expected %+v", m.Cfg, want)
+	}
+	ref.Cfg.Pooling = "cls"
+	b := NewBatch([][]int32{{1, 2, 3, 4, 5, 6, 7, 8}}, 0)
+	got, err := m.Encode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := ref.Encode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, exp) {
+		t.Fatalf("got %v, expected %v", got, exp)
+	}
+}
+
+// Models written by indecis reach FromTensors without going through Load.
+func TestFromTensorsRefusesMissingRope(t *testing.T) {
+	ref := tinyModel(t, 1)
+	tensors := map[string]safetensors.Tensor{}
+	for _, p := range ref.Params() {
+		tensors[p.Name] = safetensors.Tensor{Shape: p.Shape, Data: p.W}
+	}
+	cfg := ref.Cfg
+	cfg.GlobalTheta, cfg.LocalTheta = 0, 0
+	if _, err := FromTensors(cfg, tensors); err == nil || !strings.Contains(err.Error(), "rebuilt from its backbone") {
+		t.Fatalf("error %v", err)
 	}
 }
