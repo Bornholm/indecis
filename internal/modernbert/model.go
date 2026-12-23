@@ -61,6 +61,63 @@ func (c Config) IsGlobal(l int) bool { return l%c.GlobalEvery == 0 }
 // Window is the half-window of the local layers.
 func (c Config) Window() int { return c.LocalAttention / 2 }
 
+// UnmarshalJSON reads both layouts of config.json. transformers 5 moved
+// the RoPE bases to rope_parameters and the alternation of the windows to
+// layer_types; as there, the new fields win over the old ones.
+func (c *Config) UnmarshalJSON(b []byte) error {
+	type plain Config
+	type rope struct {
+		Theta *float64 `json:"rope_theta"`
+		Type  string   `json:"rope_type"`
+	}
+	v := struct {
+		*plain
+		Rope struct {
+			Full    rope `json:"full_attention"`
+			Sliding rope `json:"sliding_attention"`
+		} `json:"rope_parameters"`
+		LayerTypes []string `json:"layer_types"`
+	}{plain: (*plain)(c)}
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	for _, r := range []struct {
+		rope
+		dst *float64
+	}{{v.Rope.Full, &c.GlobalTheta}, {v.Rope.Sliding, &c.LocalTheta}} {
+		if r.Type != "" && r.Type != "default" {
+			return fmt.Errorf("modernbert: rope_type %q not supported", r.Type)
+		}
+		if r.Theta != nil {
+			*r.dst = *r.Theta
+		}
+	}
+	if v.LayerTypes == nil {
+		return nil
+	}
+	if len(v.LayerTypes) != c.Layers {
+		return fmt.Errorf("modernbert: %d layer_types for %d layers", len(v.LayerTypes), c.Layers)
+	}
+	// The period is the distance between the first two global layers.
+	c.GlobalEvery = max(c.Layers, 1)
+	for l, t := range v.LayerTypes {
+		if l > 0 && t == "full_attention" {
+			c.GlobalEvery = l
+			break
+		}
+	}
+	for l, t := range v.LayerTypes {
+		want := "sliding_attention"
+		if c.IsGlobal(l) {
+			want = "full_attention"
+		}
+		if t != want {
+			return fmt.Errorf("modernbert: layer_types not supported: layer %d is %q, expected %q (one global layer every %d)", l, t, want, c.GlobalEvery)
+		}
+	}
+	return nil
+}
+
 func (c Config) validate() error {
 	switch {
 	case c.Hidden <= 0 || c.Layers <= 0 || c.Heads <= 0 || c.Intermediate <= 0 || c.Vocab <= 0:
@@ -75,6 +132,9 @@ func (c Config) validate() error {
 		return fmt.Errorf("modernbert: biases are not supported")
 	case c.Pooling != "" && c.Pooling != "mean" && c.Pooling != "cls":
 		return fmt.Errorf("modernbert: pooling %q not supported", c.Pooling)
+	case !(c.GlobalTheta > 0 && c.LocalTheta > 0):
+		// Without them the model would run and give meaningless vectors.
+		return fmt.Errorf("modernbert: RoPE bases missing or invalid (global %v, local %v); a model saved by indecis v0.16.0 or earlier with this defect must be rebuilt from its backbone", c.GlobalTheta, c.LocalTheta)
 	}
 	return nil
 }
@@ -163,15 +223,26 @@ func readPooling(dir string, cfg *Config) error {
 		return fmt.Errorf("modernbert: 1_Pooling/config.json: %w", err)
 	}
 	var modes []string
-	for k, v := range p {
-		if on, _ := v.(bool); on && strings.HasPrefix(k, "pooling_mode_") {
-			modes = append(modes, strings.TrimPrefix(k, "pooling_mode_"))
+	// sentence-transformers 5 writes one pooling_mode, a name or a list of
+	// names, which wins over the older pooling_mode_* flags.
+	switch mode := p["pooling_mode"].(type) {
+	case nil:
+		for k, v := range p {
+			if on, _ := v.(bool); on && strings.HasPrefix(k, "pooling_mode_") {
+				modes = append(modes, strings.TrimSuffix(strings.TrimPrefix(k, "pooling_mode_"), "_tokens"))
+			}
 		}
+	case []any:
+		for _, m := range mode {
+			modes = append(modes, fmt.Sprint(m))
+		}
+	default:
+		modes = append(modes, fmt.Sprint(mode))
 	}
 	switch {
-	case len(modes) == 1 && modes[0] == "mean_tokens":
+	case len(modes) == 1 && modes[0] == "mean":
 		cfg.Pooling = "mean"
-	case len(modes) == 1 && modes[0] == "cls_token":
+	case len(modes) == 1 && (modes[0] == "cls" || modes[0] == "cls_token"):
 		cfg.Pooling = "cls"
 	default:
 		return fmt.Errorf("modernbert: pooling %v not supported (mean or cls)", modes)
@@ -182,6 +253,9 @@ func readPooling(dir string, cfg *Config) error {
 // FromTensors assembles a model from tensors named as in transformers
 // (the "model." prefix is accepted).
 func FromTensors(cfg Config, tensors map[string]safetensors.Tensor) (*Model, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 	H, I, V := cfg.Hidden, cfg.Intermediate, cfg.Vocab
 	get := func(name string, shape ...int) (*Param, error) {
 		t, ok := tensors[name]

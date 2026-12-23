@@ -54,7 +54,8 @@ def main():
         texts.append(" ".join([LONG] * (args.very_long // 150 + 1)))
     # Pooling of the sentence-transformers module, as the Go side reads it.
     pool_cfg = os.path.join(model_dir, "1_Pooling", "config.json")
-    cls = os.path.exists(pool_cfg) and json.load(open(pool_cfg)).get("pooling_mode_cls_token", False)
+    pool = json.load(open(pool_cfg)) if os.path.exists(pool_cfg) else {}
+    cls = pool["pooling_mode"] in ("cls", ["cls"]) if "pooling_mode" in pool else pool.get("pooling_mode_cls_token", False)
     with torch.no_grad():
         for i, t in enumerate(texts):
             enc = tok(t, return_tensors="pt", truncation=False)
